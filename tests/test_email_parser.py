@@ -27,6 +27,8 @@ SECURITY RULE: No test in this file makes any network request.
 All test data is synthetic (fake). No real emails or credentials are used.
 """
 
+import base64
+import hashlib
 import os
 import sys
 import tempfile
@@ -47,6 +49,8 @@ from src.email_parser import (
     parse_email_file,
     validate_eml_file,
     build_url_list,
+    extract_attachments,
+    DANGEROUS_EXTENSIONS,
     MAX_FILE_SIZE_BYTES,
 )
 
@@ -627,6 +631,541 @@ class TestValidateEmlFile(unittest.TestCase):
             self.assertIsNone(err)
         finally:
             os.remove(path)
+
+
+# ============================================================================
+# TC-14: Comprehensive Attachment Handling & Forensic Integrity Tests
+# ============================================================================
+
+def _create_eml_with_attachments(
+    body_text: str = "This is the body text.",
+    attachments: list[dict] | None = None,
+) -> bytes:
+    """Helper to synthesize multipart/mixed emails with specific attachment configurations."""
+    boundary = "===BoundarySIH2026==="
+    lines = [
+        "From: sender@example.com",
+        "To: recipient@example.com",
+        "Subject: Forensic Attachment Test",
+        "MIME-Version: 1.0",
+        f'Content-Type: multipart/mixed; boundary="{boundary}"',
+        "",
+        f"--{boundary}",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        body_text,
+    ]
+    if attachments:
+        for att in attachments:
+            lines.append(f"--{boundary}")
+            ctype = att.get("content_type", "application/octet-stream")
+            disposition = att["disposition"] if "disposition" in att else "attachment"
+            filename = att.get("filename")
+            cid = att.get("content_id")
+            encoding = att.get("encoding", "base64")
+
+            if disposition and filename:
+                headers = [
+                    f"Content-Type: {ctype}",
+                    f'Content-Disposition: {disposition}; filename="{filename}"',
+                ]
+            elif disposition:
+                headers = [
+                    f"Content-Type: {ctype}",
+                    f"Content-Disposition: {disposition}",
+                ]
+            elif filename:
+                headers = [f'Content-Type: {ctype}; name="{filename}"']
+            else:
+                headers = [f"Content-Type: {ctype}"]
+
+            if cid:
+                headers.append(f"Content-ID: {cid}")
+            if encoding == "corrupted_base64":
+                headers.append("Content-Transfer-Encoding: base64")
+            elif encoding:
+                headers.append(f"Content-Transfer-Encoding: {encoding}")
+
+            lines.extend(headers)
+            lines.append("")
+
+            payload = att.get("payload", b"")
+            if "raw_payload" in att:
+                raw_p = att["raw_payload"]
+                lines.append(raw_p if isinstance(raw_p, str) else raw_p.decode("latin-1"))
+            elif encoding == "base64":
+                if isinstance(payload, str):
+                    payload = payload.encode("utf-8")
+                b64_str = base64.b64encode(payload).decode("ascii")
+                lines.append(b64_str)
+            elif encoding == "corrupted_base64":
+                lines.append("???INVALID_BASE64_PAYLOAD_GARBAGE!@#$%^&*()_+===")
+            else:
+                if isinstance(payload, bytes):
+                    lines.append(payload.decode("latin-1", errors="replace"))
+                else:
+                    lines.append(str(payload))
+
+    lines.append(f"--{boundary}--")
+    lines.append("")
+    return "\r\n".join(lines).encode("utf-8")
+
+
+class TestAttachmentHandling(unittest.TestCase):
+    """Automated tests for safe email attachment extraction and inspection."""
+
+    def test_single_attachment_metadata_and_hashes(self):
+        """Single PDF attachment metadata, size, and disposition are extracted accurately."""
+        pdf_payload = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF"
+        eml_bytes = _create_eml_with_attachments(
+            attachments=[{
+                "filename": "quarterly_report.pdf",
+                "content_type": "application/pdf",
+                "disposition": "attachment",
+                "payload": pdf_payload,
+            }]
+        )
+        path = _make_temp_eml(eml_bytes)
+        try:
+            res = parse_email_file(path)
+            self.assertEqual(res["errors"], [])
+            self.assertEqual(len(res["attachments"]), 1)
+            att = res["attachments"][0]
+            self.assertEqual(att["filename"], "quarterly_report.pdf")
+            self.assertEqual(att["sanitized_filename"], "quarterly_report.pdf")
+            self.assertEqual(att["content_type"], "application/pdf")
+            self.assertEqual(att["content_disposition"], "attachment")
+            self.assertEqual(att["size_bytes"], len(pdf_payload))
+            self.assertEqual(att["sha256"], hashlib.sha256(pdf_payload).hexdigest())
+            self.assertFalse(att["is_dangerous_extension"])
+            self.assertIsNone(att["detected_dangerous_extension"])
+            self.assertFalse(att["has_double_extension"])
+            self.assertFalse(att["is_mime_mismatch"])
+            self.assertFalse(att["is_inline"])
+            self.assertFalse(att["is_nameless"])
+            self.assertIsNone(att["payload_error"])
+            self.assertEqual(att["decoding_defects"], [])
+            self.assertFalse(any("MIME decoding defects detected" in w for w in res["parse_warnings"]))
+        finally:
+            os.remove(path)
+
+    def test_multiple_attachments(self):
+        """Multiple attachments in a single email are all extracted in order."""
+        eml_bytes = _create_eml_with_attachments(
+            attachments=[
+                {"filename": "data.csv", "content_type": "text/csv", "payload": b"id,val\n1,100"},
+                {"filename": "archive.zip", "content_type": "application/zip", "payload": b"PK\x03\x04mockzip"},
+                {"filename": "photo.png", "content_type": "image/png", "payload": b"\x89PNGmockpng"},
+            ]
+        )
+        path = _make_temp_eml(eml_bytes)
+        try:
+            res = parse_email_file(path)
+            self.assertEqual(len(res["attachments"]), 3)
+            filenames = [a["filename"] for a in res["attachments"]]
+            self.assertEqual(filenames, ["data.csv", "archive.zip", "photo.png"])
+            self.assertEqual(res["attachments"][0]["content_type"], "text/csv")
+            self.assertEqual(res["attachments"][1]["content_type"], "application/zip")
+            self.assertEqual(res["attachments"][2]["content_type"], "image/png")
+        finally:
+            os.remove(path)
+
+    def test_sha256_known_test_vector(self):
+        """Attachment SHA-256 matches verified cryptographic test vectors."""
+        # Test vector: b"Hello, world!"
+        # Known SHA-256: 315f5bdb76d078c43b8ac0064e4a0164612b1fce77c869345bfc94c75894edd3
+        known_payload = b"Hello, world!"
+        known_hash = "315f5bdb76d078c43b8ac0064e4a0164612b1fce77c869345bfc94c75894edd3"
+        eml_bytes = _create_eml_with_attachments(
+            attachments=[{"filename": "test.txt", "payload": known_payload}]
+        )
+        path = _make_temp_eml(eml_bytes)
+        try:
+            res = parse_email_file(path)
+            self.assertEqual(res["attachments"][0]["sha256"], known_hash)
+        finally:
+            os.remove(path)
+
+    def test_sha256_empty_attachment_vector(self):
+        """Empty (0-byte) attachment computes the standard SHA-256 empty hash."""
+        empty_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        eml_bytes = _create_eml_with_attachments(
+            attachments=[{"filename": "empty.txt", "payload": b""}]
+        )
+        path = _make_temp_eml(eml_bytes)
+        try:
+            res = parse_email_file(path)
+            self.assertEqual(res["attachments"][0]["size_bytes"], 0)
+            self.assertEqual(res["attachments"][0]["sha256"], empty_hash)
+        finally:
+            os.remove(path)
+
+    def test_dangerous_executable_extensions(self):
+        """Dangerous extensions (.exe, .scr, .vbs, .js, .bat, .cmd, .ps1, .iso, .docm) are flagged."""
+        dangerous_samples = [
+            ("malware.exe", ".exe"),
+            ("screensaver.scr", ".scr"),
+            ("payload.vbs", ".vbs"),
+            ("dropper.js", ".js"),
+            ("script.bat", ".bat"),
+            ("command.cmd", ".cmd"),
+            ("powershell.ps1", ".ps1"),
+            ("disk_image.iso", ".iso"),
+            ("macro_enabled.docm", ".docm"),
+            ("shortcut.lnk", ".lnk"),
+        ]
+        for name, expected_ext in dangerous_samples:
+            eml_bytes = _create_eml_with_attachments(
+                attachments=[{"filename": name, "payload": b"dummy_content"}]
+            )
+            path = _make_temp_eml(eml_bytes)
+            try:
+                res = parse_email_file(path)
+                att = res["attachments"][0]
+                self.assertTrue(
+                    att["is_dangerous_extension"],
+                    msg=f"Expected {name} to be flagged as dangerous",
+                )
+                self.assertEqual(att["detected_dangerous_extension"], expected_ext)
+            finally:
+                os.remove(path)
+
+    def test_double_extension_detection(self):
+        """Double extension camouflage (e.g. invoice.pdf.exe) is detected."""
+        double_ext_samples = [
+            "invoice.pdf.exe",
+            "statement.docx.scr",
+            "photo.jpg.vbs",
+            "report.xlsx.cmd",
+            "resume.doc.js",
+            "document.pdf   .exe",  # space padded
+        ]
+        for name in double_ext_samples:
+            eml_bytes = _create_eml_with_attachments(
+                attachments=[{"filename": name, "payload": b"malicious_bytes"}]
+            )
+            path = _make_temp_eml(eml_bytes)
+            try:
+                res = parse_email_file(path)
+                att = res["attachments"][0]
+                self.assertTrue(
+                    att["has_double_extension"],
+                    msg=f"Expected {name} to be flagged as double extension",
+                )
+                self.assertIsNotNone(att["double_extension_detected"])
+            finally:
+                os.remove(path)
+
+    def test_benign_multiple_extensions_not_flagged_as_double_extension(self):
+        """Legitimate archives like archive.tar.gz are NOT flagged as double extension attacks."""
+        benign_samples = ["archive.tar.gz", "backup.tar.bz2", "data.2024.csv"]
+        for name in benign_samples:
+            eml_bytes = _create_eml_with_attachments(
+                attachments=[{"filename": name, "payload": b"benign_bytes"}]
+            )
+            path = _make_temp_eml(eml_bytes)
+            try:
+                res = parse_email_file(path)
+                att = res["attachments"][0]
+                self.assertFalse(
+                    att["has_double_extension"],
+                    msg=f"Benign file {name} should NOT be flagged as double extension",
+                )
+            finally:
+                os.remove(path)
+
+    def test_mime_type_extension_mismatch(self):
+        """Deceptive MIME type mismatches are detected."""
+        # Case A: .exe with image/jpeg
+        eml_bytes = _create_eml_with_attachments(
+            attachments=[{
+                "filename": "innocent_photo.exe",
+                "content_type": "image/jpeg",
+                "payload": b"MZ\x90mock_exe",
+            }]
+        )
+        path = _make_temp_eml(eml_bytes)
+        try:
+            res = parse_email_file(path)
+            att = res["attachments"][0]
+            self.assertTrue(att["is_mime_mismatch"])
+            self.assertIn("Dangerous extension", att["mime_mismatch_details"])
+        finally:
+            os.remove(path)
+
+        # Case B: .pdf with application/x-dosexec
+        eml_bytes_b = _create_eml_with_attachments(
+            attachments=[{
+                "filename": "real_invoice.pdf",
+                "content_type": "application/x-dosexec",
+                "payload": b"%PDF-mock",
+            }]
+        )
+        path_b = _make_temp_eml(eml_bytes_b)
+        try:
+            res_b = parse_email_file(path_b)
+            att_b = res_b["attachments"][0]
+            self.assertTrue(att_b["is_mime_mismatch"])
+            self.assertIn("Benign extension", att_b["mime_mismatch_details"])
+        finally:
+            os.remove(path_b)
+
+        # Case C: .pdf with application/octet-stream (generic, should NOT mismatch)
+        eml_bytes_c = _create_eml_with_attachments(
+            attachments=[{
+                "filename": "document.pdf",
+                "content_type": "application/octet-stream",
+                "payload": b"%PDF-mock",
+            }]
+        )
+        path_c = _make_temp_eml(eml_bytes_c)
+        try:
+            res_c = parse_email_file(path_c)
+            att_c = res_c["attachments"][0]
+            self.assertFalse(att_c["is_mime_mismatch"])
+        finally:
+            os.remove(path_c)
+
+    def test_nameless_attachment(self):
+        """Nameless attachments are handled deterministically without crashing."""
+        eml_bytes = _create_eml_with_attachments(
+            attachments=[{
+                "content_type": "application/octet-stream",
+                "disposition": "attachment",
+                "payload": b"binary_blob_content",
+            }]
+        )
+        path = _make_temp_eml(eml_bytes)
+        try:
+            res = parse_email_file(path)
+            self.assertEqual(len(res["attachments"]), 1)
+            att = res["attachments"][0]
+            self.assertTrue(att["is_nameless"])
+            self.assertIsNone(att["filename"])
+            self.assertEqual(att["sanitized_filename"], "unnamed_attachment_1")
+            self.assertEqual(att["size_bytes"], len(b"binary_blob_content"))
+            self.assertIsNotNone(att["sha256"])
+        finally:
+            os.remove(path)
+
+    def test_inline_image(self):
+        """Inline image parts with Content-ID are identified as inline assets."""
+        eml_bytes = _create_eml_with_attachments(
+            attachments=[{
+                "filename": "logo.png",
+                "content_type": "image/png",
+                "disposition": "inline",
+                "content_id": "<company_logo@example.com>",
+                "payload": b"\x89PNG\r\n\x1a\nmock",
+            }]
+        )
+        path = _make_temp_eml(eml_bytes)
+        try:
+            res = parse_email_file(path)
+            self.assertEqual(len(res["attachments"]), 1)
+            att = res["attachments"][0]
+            self.assertTrue(att["is_inline"])
+            self.assertEqual(att["content_id"], "<company_logo@example.com>")
+            self.assertEqual(att["content_type"], "image/png")
+        finally:
+            os.remove(path)
+
+    def test_corrupted_attachment_payload(self):
+        """Review and strengthen: test genuinely malformed Base64 attachment with actual CTE: base64 header.
+
+        Empirical Python get_payload(decode=True) behavior:
+        - Python's standard library email parser (email.policy.compat32) uses decode_b()
+          from email._encoded_words.
+        - decode_b() catches binascii.Error internally. For payloads with invalid characters
+          or extra padding, it uses base64.b64decode(..., validate=False) to leniently salvage
+          valid base64 characters, and records an InvalidBase64CharactersDefect on the part.
+        - For payloads with an un-decodable length (1 mod 4), decode_b() returns the encoded
+          string as raw bytes and records an InvalidBase64LengthDefect on the part.
+        - In both cases, get_payload(decode=True) does NOT raise an exception.
+        - The parser handles this leniently without crashing; size and SHA-256 are computed
+          from the decoded or fallback bytes.
+        - If an unhandled decoding exception DOES occur, extract_attachments() catches it,
+          records payload_error and a warning, and sets size_bytes=0 without crashing.
+        """
+        # Case 1: Real 'Content-Transfer-Encoding: base64' with invalid characters and garbage padding
+        eml_bytes = _create_eml_with_attachments(
+            attachments=[{
+                "filename": "corrupted.bin",
+                "content_type": "application/octet-stream",
+                "encoding": "corrupted_base64",  # Emits actual 'Content-Transfer-Encoding: base64'
+                "payload": b"",
+            }]
+        )
+        path = _make_temp_eml(eml_bytes)
+        try:
+            res = parse_email_file(path)
+            # Must not crash; errors must be empty
+            self.assertEqual(res["errors"], [])
+            self.assertEqual(len(res["attachments"]), 1)
+            att = res["attachments"][0]
+            self.assertEqual(att["filename"], "corrupted.bin")
+            self.assertEqual(att["content_disposition"], "attachment")
+            # Python compat32 decodes whatever characters it can via validate=False without raising
+            self.assertIsInstance(att["size_bytes"], int)
+            self.assertGreater(att["size_bytes"], 0)
+            self.assertIsNotNone(att["sha256"])
+            self.assertEqual(len(att["sha256"]), 64)
+            # Based on actual implementation: since get_payload(decode=True) does not raise,
+            # payload_error remains None
+            self.assertIsNone(att["payload_error"])
+            # Defect verification: invalid characters defect detected and warning recorded
+            self.assertEqual(att["decoding_defects"], ["InvalidBase64CharactersDefect"])
+            self.assertTrue(any(
+                "Attachment 'corrupted.bin': MIME decoding defects detected: InvalidBase64CharactersDefect" in w
+                for w in res["parse_warnings"]
+            ))
+        finally:
+            os.remove(path)
+
+        # Case 2: Real 'Content-Transfer-Encoding: base64' with invalid length (1 mod 4)
+        # e.g., 'Zm9vY' is length 5 (1 mod 4), which cannot be decoded even leniently
+        eml_bytes_len_err = _create_eml_with_attachments(
+            attachments=[{
+                "filename": "corrupted_len.bin",
+                "content_type": "application/octet-stream",
+                "encoding": "base64",
+                "raw_payload": "Zm9vY",
+            }]
+        )
+        path_len = _make_temp_eml(eml_bytes_len_err)
+        try:
+            res_len = parse_email_file(path_len)
+            self.assertEqual(res_len["errors"], [])
+            self.assertEqual(len(res_len["attachments"]), 1)
+            att_len = res_len["attachments"][0]
+            self.assertEqual(att_len["filename"], "corrupted_len.bin")
+            # Python's decode_b returns the raw encoded bytes b'Zm9vY' for length 1 mod 4
+            self.assertEqual(att_len["size_bytes"], 5)
+            self.assertEqual(att_len["sha256"], hashlib.sha256(b"Zm9vY").hexdigest())
+            self.assertIsNone(att_len["payload_error"])
+            # Defect verification: invalid length defect detected and warning recorded
+            self.assertEqual(att_len["decoding_defects"], ["InvalidBase64LengthDefect"])
+            self.assertTrue(any(
+                "Attachment 'corrupted_len.bin': MIME decoding defects detected: InvalidBase64LengthDefect" in w
+                for w in res_len["parse_warnings"]
+            ))
+        finally:
+            os.remove(path_len)
+
+        # Case 3: Real 'Content-Transfer-Encoding: base64' with multiple decoding defects
+        # 'Zm9vYm!=' produces both InvalidBase64CharactersDefect and InvalidBase64PaddingDefect
+        eml_bytes_multi = _create_eml_with_attachments(
+            attachments=[{
+                "filename": "corrupted_multi.bin",
+                "content_type": "application/octet-stream",
+                "encoding": "base64",
+                "raw_payload": "Zm9vYm!=",
+            }]
+        )
+        path_multi = _make_temp_eml(eml_bytes_multi)
+        try:
+            res_multi = parse_email_file(path_multi)
+            self.assertEqual(res_multi["errors"], [])
+            self.assertEqual(len(res_multi["attachments"]), 1)
+            att_multi = res_multi["attachments"][0]
+            self.assertEqual(att_multi["filename"], "corrupted_multi.bin")
+            # Multiple defects recorded
+            self.assertEqual(
+                att_multi["decoding_defects"],
+                ["InvalidBase64CharactersDefect", "InvalidBase64PaddingDefect"],
+            )
+            # Warning includes both defect names separated by comma
+            self.assertTrue(any(
+                "Attachment 'corrupted_multi.bin': MIME decoding defects detected: InvalidBase64CharactersDefect, InvalidBase64PaddingDefect" in w
+                for w in res_multi["parse_warnings"]
+            ))
+            # Verify no duplicate warnings for the same attachment
+            defect_warnings = [
+                w for w in res_multi["parse_warnings"]
+                if "Attachment 'corrupted_multi.bin': MIME decoding defects detected:" in w
+            ]
+            self.assertEqual(len(defect_warnings), 1)
+        finally:
+            os.remove(path_multi)
+
+        # Case 4: Verify the exception-handling branch of extract_attachments()
+        # When get_payload(decode=True) raises an exception, the parser records a warning and payload_error
+        import email as email_lib
+        mock_msg = email_lib.message_from_string(
+            "From: a@b.com\nTo: c@d.com\nSubject: Test\nMIME-Version: 1.0\n"
+            'Content-Type: multipart/mixed; boundary="B"\n\n'
+            "--B\nContent-Type: text/plain\n\nBody\n"
+            "--B\nContent-Type: application/octet-stream\n"
+            'Content-Disposition: attachment; filename="simulated_crash.bin"\n'
+            "Content-Transfer-Encoding: base64\n\n"
+            "Zm9v\n--B--\n"
+        )
+        crash_part = mock_msg.get_payload(1)
+        orig_get_payload = crash_part.get_payload
+
+        def _exploding_get_payload(*args, **kwargs):
+            if kwargs.get("decode") or (args and len(args) > 1 and args[1] is True):
+                raise ValueError("Simulated unrecoverable stream decode error")
+            return orig_get_payload(*args, **kwargs)
+
+        crash_part.get_payload = _exploding_get_payload
+        sim_warnings = []
+        sim_attachments = extract_attachments(mock_msg, sim_warnings)
+        self.assertEqual(len(sim_attachments), 1)
+        sim_att = sim_attachments[0]
+        self.assertEqual(sim_att["filename"], "simulated_crash.bin")
+        self.assertIn("Payload decoding failed", sim_att["payload_error"])
+        self.assertEqual(sim_att["size_bytes"], 0)
+        self.assertIsNone(sim_att["sha256"])
+        self.assertTrue(any("Payload decoding failed" in w for w in sim_warnings))
+        self.assertIsInstance(sim_att["decoding_defects"], list)
+
+    def test_emails_without_attachments(self):
+        """Emails without attachments return an empty attachments list."""
+        for sample_name in ["plain_text.eml", "multipart.eml"]:
+            res = parse_email_file(_sample(sample_name))
+            self.assertIn("attachments", res)
+            self.assertEqual(res["attachments"], [])
+
+    def test_empty_and_error_parser_results(self):
+        """Failed parsing returns a structured result with attachments = []."""
+        # Nonexistent file
+        res_missing = parse_email_file("nonexistent_file_path_12345.eml")
+        self.assertIn("attachments", res_missing)
+        self.assertEqual(res_missing["attachments"], [])
+        self.assertGreater(len(res_missing["errors"]), 0)
+
+        # Empty file
+        fd, empty_path = tempfile.mkstemp(suffix=".eml")
+        os.close(fd)
+        try:
+            res_empty = parse_email_file(empty_path)
+            self.assertIn("attachments", res_empty)
+            self.assertEqual(res_empty["attachments"], [])
+        finally:
+            os.remove(empty_path)
+
+    def test_path_traversal_filename_sanitization(self):
+        """Path traversal characters in attachment filenames are neutralized."""
+        traversal_names = [
+            ("../../../../etc/shadow", "shadow"),
+            ("..\\..\\Windows\\System32\\cmd.exe", "cmd.exe"),
+            ("/var/log/system.log", "system.log"),
+        ]
+        for raw, expected_base in traversal_names:
+            eml_bytes = _create_eml_with_attachments(
+                attachments=[{"filename": raw, "payload": b"mock_data"}]
+            )
+            path = _make_temp_eml(eml_bytes)
+            try:
+                res = parse_email_file(path)
+                att = res["attachments"][0]
+                self.assertEqual(att["sanitized_filename"], expected_base)
+                self.assertNotIn("..", att["sanitized_filename"])
+                self.assertNotIn("/", att["sanitized_filename"])
+                self.assertNotIn("\\", att["sanitized_filename"])
+            finally:
+                os.remove(path)
 
 
 # ============================================================================

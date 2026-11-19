@@ -35,6 +35,7 @@ from __future__ import annotations   # Allows "list[str]" hint style on Python <
 import email
 import email.policy
 import email.utils
+import hashlib
 import os
 import re
 from datetime import datetime, timezone
@@ -64,6 +65,31 @@ _URL_REGEX: re.Pattern[str] = re.compile(
 # Characters that end a sentence but should NOT be part of a URL when
 # the URL appears inside plain text surrounded by punctuation.
 _URL_TRAILING_JUNK: str = ".,;)\"'><\\"
+
+# Dangerous attachment extensions (executables, scripts, macro-enabled files, disk images)
+DANGEROUS_EXTENSIONS: frozenset[str] = frozenset({
+    # Windows / DOS executables & installers
+    ".exe", ".scr", ".com", ".pif", ".cpl", ".msi", ".msp", ".gadget",
+    # Scripts & command files
+    ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".ws", ".wsf", ".wsc", ".wsh",
+    ".ps1", ".ps1xml", ".ps2", ".ps2xml", ".psc1", ".psc2", ".psm1", ".psd1",
+    ".sh", ".bash", ".py", ".pyw", ".pl", ".rb", ".jar", ".hta",
+    # Disk images & virtual containers
+    ".iso", ".img", ".vhd", ".vhdx", ".dmg",
+    # Windows shortcuts & system configurations
+    ".lnk", ".inf", ".reg", ".dll", ".sys", ".drv", ".ocx",
+    # Macro-enabled Office documents
+    ".docm", ".dotm", ".xlsm", ".xltm", ".xlam", ".pptm", ".potm", ".ppam", ".ppsm", ".sldm",
+    # Compiled help and archive risks
+    ".chm", ".hlp", ".ace",
+})
+
+# Decoy extensions commonly used in double-extension attacks
+DECOY_EXTENSIONS: frozenset[str] = frozenset({
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".txt", ".rtf", ".csv", ".jpg", ".jpeg", ".png", ".gif",
+    ".mp3", ".mp4", ".zip", ".rar", ".7z",
+})
 
 
 # ======================================================================
@@ -300,9 +326,9 @@ def extract_body(
             if content_type.startswith("multipart/"):
                 continue
 
-            # Skip attachments -- we identify them but never read their content.
+            # Skip attachments -- we identify them but never read their content as body.
             disposition = str(part.get_content_disposition() or "")
-            if "attachment" in disposition.lower():
+            if "attachment" in disposition.lower() or part.get_filename():
                 continue
 
             # First text/plain part wins
@@ -479,7 +505,338 @@ def build_url_list(
 
 
 # ======================================================================
-# SECTION E — EMPTY RESULT SKELETON
+# SECTION E — ATTACHMENT EXTRACTION AND INSPECTION
+# ======================================================================
+
+def _sanitize_attachment_filename(raw_name: str | None, index: int = 1) -> tuple[str, bool]:
+    """
+    Sanitize an attachment filename for safe forensic presentation.
+
+    Strips directory traversal sequences (../ or ..\\), null bytes, control characters,
+    and replaces hazardous filesystem characters.
+
+    Parameters
+    ----------
+    raw_name : str | None
+        The filename extracted from Content-Disposition or Content-Type headers.
+    index : int
+        1-based index used to generate a deterministic fallback name for nameless attachments.
+
+    Returns
+    -------
+    tuple[str, bool]
+        (sanitized_filename, is_nameless)
+    """
+    if not raw_name or not isinstance(raw_name, str) or not raw_name.strip():
+        return f"unnamed_attachment_{index}", True
+
+    decoded = _decode_header_value(raw_name)
+    if not decoded or not decoded.strip():
+        return f"unnamed_attachment_{index}", True
+
+    # Strip null bytes and non-printable control characters
+    cleaned = decoded.replace("\x00", "")
+    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", cleaned)
+
+    # Normalize backslashes to forward slashes and extract base component (prevent directory traversal)
+    cleaned = cleaned.replace("\\", "/")
+    cleaned = os.path.basename(cleaned)
+
+    # Eliminate directory traversal patterns if still present
+    cleaned = re.sub(r"\.\.+", "_", cleaned)
+
+    # Replace forbidden filename / display characters with underscore
+    cleaned = re.sub(r'[<>:"/\\|?*]', "_", cleaned).strip()
+
+    # If filename is empty or only dots/spaces after sanitization, fallback
+    if not cleaned or not cleaned.strip(". "):
+        return f"unnamed_attachment_{index}", True
+
+    return cleaned, False
+
+
+def _check_dangerous_extension(filename: str) -> tuple[bool, str | None]:
+    """
+    Check if the file extension is a known dangerous, executable, or macro-enabled format.
+
+    Parameters
+    ----------
+    filename : str
+        Sanitized attachment filename.
+
+    Returns
+    -------
+    tuple[bool, str | None]
+        (is_dangerous, detected_extension)
+    """
+    _, ext = os.path.splitext(filename.lower())
+    if ext in DANGEROUS_EXTENSIONS:
+        return True, ext
+    return False, None
+
+
+def _check_double_extension(filename: str) -> tuple[bool, str | None]:
+    """
+    Detect double-extension masquerading techniques (e.g., 'invoice.pdf.exe', 'photo.jpg.scr').
+
+    Parameters
+    ----------
+    filename : str
+        Sanitized attachment filename.
+
+    Returns
+    -------
+    tuple[bool, str | None]
+        (has_double_extension, details)
+    """
+    # Split by dot, stripping whitespace around each segment
+    tokens = [t.strip().lower() for t in filename.split(".") if t.strip()]
+    if len(tokens) >= 3:
+        outer_ext = f".{tokens[-1]}"
+        # Check if outer extension is dangerous
+        if outer_ext in DANGEROUS_EXTENSIONS:
+            # Check if any preceding token is a known decoy extension
+            for token in tokens[1:-1]:
+                cand_decoy = f".{token}"
+                if cand_decoy in DECOY_EXTENSIONS:
+                    return (
+                        True,
+                        f"Dangerous extension '{outer_ext}' concealed after decoy extension '{cand_decoy}'",
+                    )
+    return False, None
+
+
+def _check_mime_extension_mismatch(content_type: str, filename: str) -> tuple[bool, str | None]:
+    """
+    Detect deceptive mismatches between the declared MIME type and the file extension.
+
+    Parameters
+    ----------
+    content_type : str
+        Declared Content-Type (e.g., 'image/jpeg', 'application/pdf').
+    filename : str
+        Sanitized attachment filename.
+
+    Returns
+    -------
+    tuple[bool, str | None]
+        (is_mismatch, details)
+    """
+    ctype = content_type.lower().strip()
+    _, ext = os.path.splitext(filename.lower())
+
+    if not ext:
+        return False, None
+
+    # Case 1: Executable or script extension declared with benign document or media MIME type
+    if ext in DANGEROUS_EXTENSIONS:
+        benign_prefixes = (
+            "image/",
+            "audio/",
+            "video/",
+            "text/plain",
+            "text/html",
+            "text/csv",
+            "application/pdf",
+            "application/msword",
+            "application/vnd.ms-excel",
+            "application/vnd.ms-powerpoint",
+            "application/vnd.openxmlformats-officedocument.",
+        )
+        if any(ctype.startswith(prefix) for prefix in benign_prefixes):
+            return (
+                True,
+                f"Dangerous extension '{ext}' disguised with benign MIME type '{ctype}'",
+            )
+
+    # Case 2: Document or media extension declared with executable MIME type
+    benign_exts = {
+        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+        ".txt", ".csv", ".jpg", ".jpeg", ".png", ".gif", ".webp",
+    }
+    if ext in benign_exts:
+        exec_types = {
+            "application/x-dosexec",
+            "application/x-msdownload",
+            "application/x-executable",
+            "application/x-msdos-program",
+            "application/x-bat",
+            "application/x-sh",
+            "application/x-vbs",
+            "application/x-csh",
+        }
+        if ctype in exec_types:
+            return (
+                True,
+                f"Benign extension '{ext}' declared with executable MIME type '{ctype}'",
+            )
+
+    return False, None
+
+
+def extract_attachments(
+    msg: email.message.Message,
+    warnings: list[str]
+) -> list[dict[str, Any]]:
+    """
+    Walk the MIME structure of an email message and extract safe metadata and
+    SHA-256 cryptographic digests for all attached files and embedded inline assets.
+
+    CRITICAL SECURITY GUARANTEES:
+    1. Attachments are NEVER executed, opened with native applications, or rendered.
+    2. Attachment payloads are NEVER saved to the filesystem or written to disk.
+    3. Archive attachments (.zip, .tar, .iso, etc.) are NEVER extracted or unpacked.
+    4. Payloads are decoded ONLY in-memory to compute their byte length and SHA-256 hash.
+
+    Parameters
+    ----------
+    msg : email.message.Message
+        The root parsed email message object.
+    warnings : list[str]
+        A mutable list to append non-fatal warning messages to.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        List of structured attachment metadata dictionaries.
+    """
+    attachments: list[dict[str, Any]] = []
+    attachment_index = 0
+
+    for part in msg.walk():
+        # Skip multipart container nodes (they have no payload themselves)
+        if part.is_multipart() or part.get_content_type().startswith("multipart/"):
+            continue
+
+        content_type = str(part.get_content_type() or "application/octet-stream").lower().strip()
+        disposition = part.get_content_disposition()
+        disposition_str = str(disposition).lower().strip() if disposition else None
+
+        raw_filename = part.get_filename()
+        if not raw_filename:
+            raw_filename = part.get_param("name", header="content-type")
+        if not raw_filename:
+            raw_filename = part.get_param("filename", header="content-disposition")
+        if not raw_filename:
+            ct_raw = str(part.get("Content-Type") or "")
+            match = re.search(r'name\s*=\s*["\']?([^";\r\n]+)', ct_raw, re.IGNORECASE)
+            if match:
+                raw_filename = match.group(1).strip()
+        if not raw_filename:
+            cd_raw = str(part.get("Content-Disposition") or "")
+            match = re.search(r'filename\s*=\s*["\']?([^";\r\n]+)', cd_raw, re.IGNORECASE)
+            if match:
+                raw_filename = match.group(1).strip()
+
+        content_id = part.get("Content-ID")
+        content_id_str = str(content_id).strip() if content_id else None
+
+        # Determine whether this part is an attachment or inline asset
+        is_attachment = False
+        if disposition_str == "attachment":
+            is_attachment = True
+        elif raw_filename:
+            is_attachment = True
+        elif disposition_str == "inline" and (
+            content_type.startswith("image/") or content_id_str or not content_type.startswith("text/")
+        ):
+            is_attachment = True
+        elif not content_type.startswith("text/") and disposition_str != "inline":
+            is_attachment = True
+        elif content_type in ("text/plain", "text/html") and disposition_str == "inline" and content_id_str:
+            is_attachment = True
+
+        if not is_attachment:
+            continue
+
+        attachment_index += 1
+
+        # Sanitize filename and detect nameless attachments
+        sanitized_filename, is_nameless = _sanitize_attachment_filename(
+            raw_filename, index=attachment_index
+        )
+        decoded_filename = _decode_header_value(raw_filename) if raw_filename else None
+
+        # Determine inline status
+        is_inline = (
+            disposition_str == "inline"
+            or (content_type.startswith("image/") and not disposition_str)
+            or bool(content_id_str)
+        )
+
+        # Decode payload safely in-memory to compute size and SHA-256 hash
+        payload_bytes: bytes | None = None
+        payload_error: str | None = None
+
+        try:
+            payload_bytes = part.get_payload(decode=True)
+        except Exception as exc:
+            payload_error = f"Payload decoding failed: {exc}"
+            warnings.append(
+                f"Attachment '{sanitized_filename}': {payload_error}"
+            )
+
+        # Inspect MIME decoding defects recorded by Python's email parser
+        decoding_defects: list[str] = [
+            type(d).__name__ for d in getattr(part, "defects", [])
+        ]
+        if decoding_defects:
+            defect_names_str = ", ".join(decoding_defects)
+            warnings.append(
+                f"Attachment '{sanitized_filename}': MIME decoding defects detected: {defect_names_str}"
+            )
+
+        if payload_bytes is None and not payload_error:
+            # Fallback for unencoded or raw payload strings
+            raw_payload = part.get_payload()
+            if isinstance(raw_payload, str):
+                payload_bytes = raw_payload.encode("utf-8", errors="replace")
+            elif isinstance(raw_payload, bytes):
+                payload_bytes = raw_payload
+            else:
+                payload_bytes = b""
+
+        if payload_bytes is not None:
+            size_bytes = len(payload_bytes)
+            sha256_hash = hashlib.sha256(payload_bytes).hexdigest()
+        else:
+            size_bytes = 0
+            sha256_hash = None
+
+        # Heuristic threat analysis on attachment metadata
+        is_dangerous, detected_danger = _check_dangerous_extension(sanitized_filename)
+        has_double, double_details = _check_double_extension(sanitized_filename)
+        is_mismatch, mismatch_details = _check_mime_extension_mismatch(
+            content_type, sanitized_filename
+        )
+
+        attachment_record: dict[str, Any] = {
+            "filename": decoded_filename,
+            "sanitized_filename": sanitized_filename,
+            "content_type": content_type,
+            "content_disposition": disposition_str,
+            "size_bytes": size_bytes,
+            "sha256": sha256_hash,
+            "is_dangerous_extension": is_dangerous,
+            "detected_dangerous_extension": detected_danger,
+            "has_double_extension": has_double,
+            "double_extension_detected": double_details,
+            "is_mime_mismatch": is_mismatch,
+            "mime_mismatch_details": mismatch_details,
+            "is_inline": is_inline,
+            "content_id": content_id_str,
+            "is_nameless": is_nameless,
+            "payload_error": payload_error,
+            "decoding_defects": decoding_defects,
+        }
+
+        attachments.append(attachment_record)
+
+    return attachments
+
+
+# ======================================================================
+# SECTION F — EMPTY RESULT SKELETON
 # ======================================================================
 
 def _build_empty_result(file_path: str) -> dict[str, Any]:
@@ -550,6 +907,8 @@ def _build_empty_result(file_path: str) -> dict[str, Any]:
         },
         # All URLs found in the email (never visited)
         "urls": [],          # list of {"url", "found_in", "count"}
+        # Attachments extracted from the email (never executed or saved to disk)
+        "attachments": [],   # list of attachment metadata dicts
         # Non-fatal issues encountered during parsing
         "parse_warnings": [],
         # Fatal issues that prevented full parsing
@@ -558,7 +917,7 @@ def _build_empty_result(file_path: str) -> dict[str, Any]:
 
 
 # ======================================================================
-# SECTION F — MAIN PUBLIC FUNCTION
+# SECTION G — MAIN PUBLIC FUNCTION
 # ======================================================================
 
 def parse_email_file(file_path: str) -> dict[str, Any]:
@@ -584,6 +943,7 @@ def parse_email_file(file_path: str) -> dict[str, Any]:
             authentication_headers : SPF, DKIM, DMARC evidence headers
             body                   : plain_text and html content
             urls                   : extracted URLs with source and count
+            attachments            : extracted attachment metadata and SHA-256 digests
             parse_warnings         : non-fatal issues
             errors                 : fatal issues that stopped full parsing
 
@@ -718,7 +1078,13 @@ def parse_email_file(file_path: str) -> dict[str, Any]:
             "The email may be attachment-only or severely malformed."
         )
 
-    # -- Step 9: Extract URLs --------------------------------------------------
+    # -- Step 9: Extract attachments -------------------------------------------
+    # SECURITY: Attachment payloads are decoded ONLY in memory to compute their
+    # SHA-256 hash and byte size. They are NEVER written to disk, executed,
+    # or unpacked.
+    result["attachments"] = extract_attachments(msg, warnings)
+
+    # -- Step 10: Extract URLs -------------------------------------------------
     # SECURITY: URLs are collected for forensic analysis only.
     # They are NEVER visited, fetched, or passed to any network function.
     text_urls = _extract_urls_from_text(result["body"]["plain_text"] or "")
