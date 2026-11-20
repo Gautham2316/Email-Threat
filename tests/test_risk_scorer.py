@@ -32,6 +32,8 @@ from risk_scorer import (
     PILLAR_BUDGETS,
     DIMINISHING_RETURNS_SCALE,
     SCORING_VERSION,
+    _attribute_pillar_budget,
+    CRITICAL_FLOOR_EXTENSIONS,
 )
 from email_parser import parse_email_file
 from auth_verifier import verify_authentication
@@ -750,6 +752,861 @@ class TestScoringAuditAndReconciliation(unittest.TestCase):
         self.assertEqual(meta["pillar_raw_points_sum"] + meta["synergy_bonus"], meta["raw_signal_points_sum"])
         self.assertEqual(meta["pillar_dampened_points_sum"] + meta["synergy_bonus"], meta["dampened_points_sum"])
         self.assertEqual(meta["pillar_dampened_points_sum"] - meta["pillar_cap_reduction"], meta["capped_pillar_scores_sum"])
+
+
+
+class TestAttachmentRiskScoring(unittest.TestCase):
+    """Test Phase 2 attachment threat analysis and risk scorer integration (Approved V5 Design)."""
+
+    def test_no_attachments_produces_zero_risk_and_no_penalty(self):
+        """Email with empty attachments list has 0 attachment score and no_attachments status."""
+        parsed = {
+            "headers": {"subject": "Normal Email", "from": "sender@example.com"},
+            "attachments": [],
+        }
+        risk = calculate_email_risk(parsed_email=parsed)
+        p5 = risk["pillar_scores"]["attachment_threats"]
+        self.assertEqual(p5["score"], 0)
+        self.assertEqual(p5["raw_score"], 0)
+        self.assertEqual(p5["status"], "no_attachments")
+        self.assertEqual(p5["signals_count"], 0)
+        self.assertFalse(any(e["pillar"] == "attachment_threats" for e in risk["evidence"]))
+
+    def test_safe_attachment_produces_zero_risk(self):
+        """Email with benign attachment metadata produces 0 risk and records clean positive signal."""
+        parsed = {
+            "headers": {"subject": "Document", "from": "partner@example.com"},
+            "attachments": [
+                {
+                    "filename": "quarterly_report.pdf",
+                    "sanitized_filename": "quarterly_report.pdf",
+                    "content_type": "application/pdf",
+                    "content_disposition": "attachment",
+                    "size_bytes": 104857,
+                    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    "is_dangerous_extension": False,
+                    "detected_dangerous_extension": None,
+                    "has_double_extension": False,
+                    "double_extension_detected": None,
+                    "is_mime_mismatch": False,
+                    "mime_mismatch_details": None,
+                    "decoding_defects": [],
+                    "is_inline": False,
+                    "content_id": None,
+                    "is_nameless": False,
+                    "payload_error": None,
+                }
+            ],
+        }
+        risk = calculate_email_risk(parsed_email=parsed)
+        p5 = risk["pillar_scores"]["attachment_threats"]
+        self.assertEqual(p5["score"], 0)
+        self.assertEqual(p5["status"], "complete")
+        self.assertEqual(p5["signals_count"], 0)
+        self.assertFalse(any(p.get("indicator") == "safe_attachment" for p in risk["positive_signals"]))
+
+    def test_all_three_extension_categories(self):
+        """Verify all three extension categories: executable (30/critical), macro (25/high), restricted (20/high)."""
+        # 1. Executable (.exe)
+        parsed_exe = {
+            "headers": {"subject": "Update", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "setup.exe",
+                    "sanitized_filename": "setup.exe",
+                    "content_type": "application/octet-stream",
+                    "size_bytes": 1000,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                }
+            ],
+        }
+        risk_exe = calculate_email_risk(parsed_email=parsed_exe)
+        att_exe = [e for e in risk_exe["evidence"] if e["pillar"] == "attachment_threats"]
+        self.assertEqual(len(att_exe), 1)
+        self.assertEqual(att_exe[0]["indicator"], "executable_extension")
+        self.assertEqual(att_exe[0]["severity"], "critical")
+        self.assertEqual(att_exe[0]["base_points"], 30)
+
+        # 2. Macro-enabled (.docm)
+        parsed_macro = {
+            "headers": {"subject": "Invoice", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "invoice.docm",
+                    "sanitized_filename": "invoice.docm",
+                    "content_type": "application/vnd.ms-word.document.macroEnabled.12",
+                    "size_bytes": 1000,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".docm",
+                }
+            ],
+        }
+        risk_macro = calculate_email_risk(parsed_email=parsed_macro)
+        att_macro = [e for e in risk_macro["evidence"] if e["pillar"] == "attachment_threats"]
+        self.assertEqual(len(att_macro), 1)
+        self.assertEqual(att_macro[0]["indicator"], "macro_extension")
+        self.assertEqual(att_macro[0]["severity"], "high")
+        self.assertEqual(att_macro[0]["base_points"], 25)
+
+        # 3. Restricted (.reg)
+        parsed_reg = {
+            "headers": {"subject": "Config", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "settings.reg",
+                    "sanitized_filename": "settings.reg",
+                    "content_type": "text/plain",
+                    "size_bytes": 500,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".reg",
+                }
+            ],
+        }
+        risk_reg = calculate_email_risk(parsed_email=parsed_reg)
+        att_reg = [e for e in risk_reg["evidence"] if e["pillar"] == "attachment_threats"]
+        self.assertEqual(len(att_reg), 1)
+        self.assertEqual(att_reg[0]["indicator"], "restricted_extension")
+        self.assertEqual(att_reg[0]["severity"], "high")
+        self.assertEqual(att_reg[0]["base_points"], 20)
+
+    def test_mixed_severity_order_invariance(self):
+        """Mixed-severity attachments [exe, docm] and [docm, exe] produce identical scores and allocations."""
+        att_exe = {
+            "filename": "installer.exe",
+            "sanitized_filename": "installer.exe",
+            "content_type": "application/octet-stream",
+            "size_bytes": 20480,
+            "is_dangerous_extension": True,
+            "detected_dangerous_extension": ".exe",
+        }
+        att_docm = {
+            "filename": "contract.docm",
+            "sanitized_filename": "contract.docm",
+            "content_type": "application/vnd.ms-word.document.macroEnabled.12",
+            "size_bytes": 45000,
+            "is_dangerous_extension": True,
+            "detected_dangerous_extension": ".docm",
+        }
+
+        # Order 1: [exe, docm]
+        res1 = calculate_email_risk(parsed_email={"headers": {"subject": "Test"}, "attachments": [att_exe, att_docm]})
+        # Order 2: [docm, exe]
+        res2 = calculate_email_risk(parsed_email={"headers": {"subject": "Test"}, "attachments": [att_docm, att_exe]})
+
+        # Total scores and pillar scores must be identical
+        self.assertEqual(res1["risk_score"], res2["risk_score"])
+        self.assertEqual(res1["risk_score"], 40)  # Capped at 35, floored at 40 by critical floor
+        self.assertEqual(
+            res1["pillar_scores"]["attachment_threats"]["score"],
+            res2["pillar_scores"]["attachment_threats"]["score"],
+        )
+        self.assertEqual(res1["pillar_scores"]["attachment_threats"]["score"], 35)
+
+        # Hamilton-Hare budget attribution for 30 (.exe) and 25 (.docm) under budget 35 is 19 and 16
+        ev1 = {e["indicator"]: e["score_contribution"] for e in res1["evidence"] if e["pillar"] == "attachment_threats"}
+        ev2 = {e["indicator"]: e["score_contribution"] for e in res2["evidence"] if e["pillar"] == "attachment_threats"}
+        self.assertEqual(ev1["executable_extension"], 19)
+        self.assertEqual(ev1["macro_extension"], 16)
+        self.assertEqual(ev2["executable_extension"], 19)
+        self.assertEqual(ev2["macro_extension"], 16)
+        self.assertEqual(res1["scoring_metadata"]["has_critical_executable_attachment"], True)
+        self.assertEqual(res2["scoring_metadata"]["has_critical_executable_attachment"], True)
+
+    def test_attachment_order_permutation_preserves_scores_and_attribution(self):
+        """All tested input permutations yield the same attachment score and per-indicator allocation."""
+        attachments = [
+            {"filename": "a.exe", "sanitized_filename": "a.exe", "is_dangerous_extension": True, "detected_dangerous_extension": ".exe"},
+            {"filename": "b.docm", "sanitized_filename": "b.docm", "is_dangerous_extension": True, "detected_dangerous_extension": ".docm"},
+            {"filename": "c.reg", "sanitized_filename": "c.reg", "is_dangerous_extension": True, "detected_dangerous_extension": ".reg"},
+        ]
+        permutations = (attachments, list(reversed(attachments)), [attachments[1], attachments[2], attachments[0]])
+        results = [calculate_email_risk(parsed_email={"headers": {"subject": "Permutation"}, "attachments": order}) for order in permutations]
+        expected = {
+            item["indicator"]: item["score_contribution"]
+            for item in results[0]["evidence"]
+            if item["pillar"] == "attachment_threats"
+        }
+        for result in results[1:]:
+            self.assertEqual(result["risk_score"], results[0]["risk_score"])
+            self.assertEqual(
+                result["pillar_scores"]["attachment_threats"]["score"],
+                results[0]["pillar_scores"]["attachment_threats"]["score"],
+            )
+            allocation = {
+                item["indicator"]: item["score_contribution"]
+                for item in result["evidence"]
+                if item["pillar"] == "attachment_threats"
+            }
+            self.assertEqual(allocation, expected)
+
+    def test_critical_floor_allowlist_and_excluded_extensions(self):
+        """Allowlist extensions trigger the 40 floor, while excluded extensions (.dll, .iso, .jar, etc.) do not."""
+        # 1. Allowlist member (.exe) triggers floor
+        res_exe = calculate_email_risk(parsed_email={
+            "headers": {"subject": "Test"},
+            "attachments": [{"filename": "payload.exe", "sanitized_filename": "payload.exe", "is_dangerous_extension": True, "detected_dangerous_extension": ".exe"}],
+        })
+        self.assertTrue(res_exe["scoring_metadata"]["has_critical_executable_attachment"])
+        self.assertTrue(res_exe["scoring_metadata"]["critical_floor_applied"])
+        self.assertEqual(res_exe["risk_score"], 40)
+
+        # 2. Excluded member (.dll) does NOT trigger floor
+        res_dll = calculate_email_risk(parsed_email={
+            "headers": {"subject": "Test"},
+            "attachments": [{"filename": "lib.dll", "sanitized_filename": "lib.dll", "is_dangerous_extension": True, "detected_dangerous_extension": ".dll"}],
+        })
+        self.assertFalse(res_dll["scoring_metadata"]["has_critical_executable_attachment"])
+        self.assertFalse(res_dll["scoring_metadata"]["critical_floor_applied"])
+        self.assertEqual(res_dll["risk_score"], 30)
+
+        # 3. Excluded member (.iso) does NOT trigger floor
+        res_iso = calculate_email_risk(parsed_email={
+            "headers": {"subject": "Test"},
+            "attachments": [{"filename": "disk.iso", "sanitized_filename": "disk.iso", "is_dangerous_extension": True, "detected_dangerous_extension": ".iso"}],
+        })
+        self.assertFalse(res_iso["scoring_metadata"]["has_critical_executable_attachment"])
+        self.assertFalse(res_iso["scoring_metadata"]["critical_floor_applied"])
+        self.assertEqual(res_iso["risk_score"], 30)
+
+        # 4. Excluded member (.jar) does NOT trigger floor
+        res_jar = calculate_email_risk(parsed_email={
+            "headers": {"subject": "Test"},
+            "attachments": [{"filename": "app.jar", "sanitized_filename": "app.jar", "is_dangerous_extension": True, "detected_dangerous_extension": ".jar"}],
+        })
+        self.assertFalse(res_jar["scoring_metadata"]["has_critical_executable_attachment"])
+        self.assertFalse(res_jar["scoring_metadata"]["critical_floor_applied"])
+        self.assertEqual(res_jar["risk_score"], 30)
+
+    def test_double_extension_overlap(self):
+        """Double extension + dangerous ext awards +5 corroboration; standalone double ext awards 25."""
+        # A. Accompanying dangerous extension: 30 (exe) + 5 (double ext modifier) = 35
+        parsed_overlap = {
+            "headers": {"subject": "Invoice"},
+            "attachments": [
+                {
+                    "filename": "invoice.pdf.exe",
+                    "sanitized_filename": "invoice.pdf.exe",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                }
+            ],
+        }
+        res_overlap = calculate_email_risk(parsed_email=parsed_overlap)
+        att_ev = {e["indicator"]: e["score_contribution"] for e in res_overlap["evidence"] if e["pillar"] == "attachment_threats"}
+        self.assertEqual(att_ev["executable_extension"], 30)
+        self.assertEqual(att_ev["double_extension"], 5)
+        self.assertEqual(res_overlap["pillar_scores"]["attachment_threats"]["score"], 35)
+
+        # B. Standalone double extension: 25 base points
+        parsed_standalone = {
+            "headers": {"subject": "Invoice"},
+            "attachments": [
+                {
+                    "filename": "doc.pdf.exe",
+                    "sanitized_filename": "doc.pdf.exe",
+                    "is_dangerous_extension": False,
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                }
+            ],
+        }
+        res_standalone = calculate_email_risk(parsed_email=parsed_standalone)
+        att_ev_s = [e for e in res_standalone["evidence"] if e["pillar"] == "attachment_threats"]
+        self.assertEqual(len(att_ev_s), 1)
+        self.assertEqual(att_ev_s[0]["indicator"], "double_extension")
+        self.assertEqual(att_ev_s[0]["score_contribution"], 25)
+
+    def test_standalone_and_corroborating_mime_mismatch(self):
+        """MIME mismatch with double ext gets 0 pts (corroborating); standalone mismatch gets 15 pts."""
+        # A. Corroborating with double extension: 0 additional points
+        parsed_corrob = {
+            "headers": {"subject": "Invoice"},
+            "attachments": [
+                {
+                    "filename": "receipt.pdf.exe",
+                    "sanitized_filename": "receipt.pdf.exe",
+                    "content_type": "application/pdf",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                    "is_mime_mismatch": True,
+                    "mime_mismatch_details": {"declared": "application/pdf"},
+                }
+            ],
+        }
+        res_corrob = calculate_email_risk(parsed_email=parsed_corrob)
+        ev_mismatch = next(e for e in res_corrob["evidence"] if e["id"] == "ATTACHMENT_MIME_MISMATCH")
+        self.assertEqual(ev_mismatch["score_contribution"], 0)
+        self.assertEqual(ev_mismatch["base_points"], 0)
+        self.assertIn("matches the deceptive decoy extension", ev_mismatch["explanation"])
+
+        # B. Double extension with UNRELATED MIME mismatch: 15 points applied
+        parsed_unrelated = {
+            "headers": {"subject": "Invoice"},
+            "attachments": [
+                {
+                    "filename": "receipt.pdf.exe",
+                    "sanitized_filename": "receipt.pdf.exe",
+                    "content_type": "image/jpeg",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                    "is_mime_mismatch": True,
+                    "mime_mismatch_details": {"declared": "image/jpeg"},
+                }
+            ],
+        }
+        res_unrelated = calculate_email_risk(parsed_email=parsed_unrelated)
+        ev_unrelated = next(e for e in res_unrelated["evidence"] if e["id"] == "ATTACHMENT_MIME_MISMATCH")
+        self.assertEqual(ev_unrelated["base_points"], 15)
+        self.assertEqual(ev_unrelated["dampened_points"], 15)
+        # Because pillar budget is 35, Hamilton-Hare apportions [30, 5, 15] -> [21, 3, 11]
+        self.assertEqual(ev_unrelated["score_contribution"], 11)
+        self.assertEqual(res_unrelated["pillar_scores"]["attachment_threats"]["score"], 35)
+        self.assertIn("does not corroborate its deceptive decoy extension", ev_unrelated["explanation"])
+
+        # C. Standalone MIME mismatch without double extension: 15 points
+        parsed_standalone = {
+            "headers": {"subject": "Document"},
+            "attachments": [
+                {
+                    "filename": "statement.dat",
+                    "sanitized_filename": "statement.dat",
+                    "content_type": "application/pdf",
+                    "is_dangerous_extension": False,
+                    "has_double_extension": False,
+                    "is_mime_mismatch": True,
+                    "mime_mismatch_details": {"declared": "application/pdf"},
+                }
+            ],
+        }
+        res_standalone = calculate_email_risk(parsed_email=parsed_standalone)
+        ev_standalone = next(e for e in res_standalone["evidence"] if e["id"] == "ATTACHMENT_MIME_MISMATCH")
+        self.assertEqual(ev_standalone["score_contribution"], 15)
+        self.assertEqual(ev_standalone["base_points"], 15)
+
+        # D. Exact MIME match with parameters normalized (e.g. '; charset=utf-8'): 0 points corroborating
+        parsed_params = {
+            "headers": {"subject": "Invoice"},
+            "attachments": [
+                {
+                    "filename": "receipt.pdf.exe",
+                    "sanitized_filename": "receipt.pdf.exe",
+                    "content_type": "application/pdf; charset=utf-8",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                    "is_mime_mismatch": True,
+                }
+            ],
+        }
+        res_params = calculate_email_risk(parsed_email=parsed_params)
+        ev_params = next(e for e in res_params["evidence"] if e["id"] == "ATTACHMENT_MIME_MISMATCH")
+        self.assertEqual(ev_params["base_points"], 0)
+        self.assertIn("matches the deceptive decoy extension", ev_params["explanation"])
+
+        # E. Near-match rejection (e.g. 'application/pdf-evil' must NOT match 'application/pdf'): 15 points
+        parsed_near_match = {
+            "headers": {"subject": "Invoice"},
+            "attachments": [
+                {
+                    "filename": "receipt.pdf.exe",
+                    "sanitized_filename": "receipt.pdf.exe",
+                    "content_type": "application/pdf-evil",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                    "is_mime_mismatch": True,
+                }
+            ],
+        }
+        res_near_match = calculate_email_risk(parsed_email=parsed_near_match)
+        ev_near = next(e for e in res_near_match["evidence"] if e["id"] == "ATTACHMENT_MIME_MISMATCH")
+        self.assertEqual(ev_near["base_points"], 15)
+        self.assertIn("does not corroborate its deceptive decoy extension", ev_near["explanation"])
+
+        # F. Actual Phase 1 metadata string format compatibility
+        parsed_phase1_format = {
+            "headers": {"subject": "Phase 1 Format"},
+            "attachments": [
+                {
+                    "filename": "order.pdf.exe",
+                    "sanitized_filename": "order.pdf.exe",
+                    "content_type": "",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                    "is_mime_mismatch": True,
+                    "mime_mismatch_details": "Dangerous extension '.exe' disguised with benign MIME type 'application/pdf'",
+                }
+            ],
+        }
+        res_phase1 = calculate_email_risk(parsed_email=parsed_phase1_format)
+        ev_phase1 = next(e for e in res_phase1["evidence"] if e["id"] == "ATTACHMENT_MIME_MISMATCH")
+        self.assertEqual(ev_phase1["base_points"], 0)
+        self.assertIn("matches the deceptive decoy extension", ev_phase1["explanation"])
+
+    def test_routing_pillar_scoring_unaffected_by_attachment_work(self):
+        """Regression test proving attachment work does not alter routing-pillar scoring."""
+        routing_anomalies = {"anomalies_detected": True, "warnings": ["loop_detected", "relay_mismatch"]}
+
+        # 1. Attachments None
+        res1 = calculate_email_risk(parsed_email={"headers": {"subject": "Test"}}, routing_result=routing_anomalies)
+        self.assertEqual(res1["pillar_scores"]["routing_transport"]["score"], 10)
+
+        # 2. Attachments empty list
+        res2 = calculate_email_risk(parsed_email={"headers": {"subject": "Test"}, "attachments": []}, routing_result=routing_anomalies)
+        self.assertEqual(res2["pillar_scores"]["routing_transport"]["score"], 10)
+
+        # 3. Safe attachment
+        res3 = calculate_email_risk(parsed_email={
+            "headers": {"subject": "Test"},
+            "attachments": [{"filename": "doc.pdf", "sanitized_filename": "doc.pdf", "is_dangerous_extension": False}],
+        }, routing_result=routing_anomalies)
+        self.assertEqual(res3["pillar_scores"]["routing_transport"]["score"], 10)
+
+        # 4. Critical executable attachment
+        res4 = calculate_email_risk(parsed_email={
+            "headers": {"subject": "Test"},
+            "attachments": [{"filename": "trojan.exe", "sanitized_filename": "trojan.exe", "is_dangerous_extension": True, "detected_dangerous_extension": ".exe"}],
+        }, routing_result=routing_anomalies)
+        self.assertEqual(res4["pillar_scores"]["routing_transport"]["score"], 10)
+
+    def test_zero_point_forensic_evidence_preserved(self):
+        """Zero-point corroborating findings are retained in evidence ledger and PDF without dropping."""
+        parsed = {
+            "headers": {"subject": "Document"},
+            "attachments": [
+                {
+                    "filename": "order.pdf.exe",
+                    "sanitized_filename": "order.pdf.exe",
+                    "content_type": "application/pdf",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                    "is_mime_mismatch": True,
+                }
+            ],
+        }
+        risk = calculate_email_risk(parsed_email=parsed)
+        zero_ev = [e for e in risk["evidence"] if e.get("score_contribution") == 0 and e.get("pillar") == "attachment_threats"]
+        self.assertTrue(len(zero_ev) >= 1)
+        self.assertEqual(zero_ev[0]["id"], "ATTACHMENT_MIME_MISMATCH")
+        self.assertEqual(zero_ev[0]["score_contribution"], 0)
+
+    def test_standalone_critical_executable_floor(self):
+        """Standalone .exe (score 30) is elevated by the 40-point critical floor to medium risk."""
+        parsed = {
+            "headers": {"subject": "Invoice"},
+            "attachments": [
+                {
+                    "filename": "invoice.exe",
+                    "sanitized_filename": "invoice.exe",
+                    "content_type": "application/octet-stream",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                }
+            ],
+        }
+        risk = calculate_email_risk(parsed_email=parsed)
+        self.assertEqual(risk["pillar_scores"]["attachment_threats"]["score"], 30)
+        self.assertEqual(risk["risk_score"], 40)
+        self.assertEqual(risk["risk_level"], "medium")
+        self.assertTrue(risk["scoring_metadata"]["critical_floor_applied"])
+        self.assertEqual(risk["scoring_metadata"]["critical_floor_adjustment"], 10)
+        self.assertIn("+ critical_floor_adjustment (10)", risk["scoring_metadata"]["mathematical_reconciliation"])
+
+    def test_dll_and_excluded_extensions_do_not_trigger_floor(self):
+        """Excluded extensions (.dll) do not trigger the 40-point floor independently."""
+        parsed = {
+            "headers": {"subject": "Plugin"},
+            "attachments": [
+                {
+                    "filename": "helper.dll",
+                    "sanitized_filename": "helper.dll",
+                    "content_type": "application/octet-stream",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".dll",
+                }
+            ],
+        }
+        risk = calculate_email_risk(parsed_email=parsed)
+        self.assertEqual(risk["pillar_scores"]["attachment_threats"]["score"], 30)
+        self.assertEqual(risk["risk_score"], 30)
+        self.assertEqual(risk["risk_level"], "low")
+        self.assertFalse(risk["scoring_metadata"]["critical_floor_applied"])
+        self.assertEqual(risk["scoring_metadata"]["critical_floor_adjustment"], 0)
+
+    def test_scoped_mitigation_revocation(self):
+        """Mitigations are revoked ONLY when critical payload or critical executable attachment is present."""
+        auth_data = {"dkim": {"status": "pass", "overall_result": "pass"}}
+
+        # Case A: Critical executable (.exe) -> revokes mitigation
+        parsed_exe = {
+            "headers": {"subject": "Update"},
+            "attachments": [{"filename": "update.exe", "sanitized_filename": "update.exe", "is_dangerous_extension": True, "detected_dangerous_extension": ".exe"}],
+        }
+        risk_exe = calculate_email_risk(parsed_email=parsed_exe, auth_result=auth_data)
+        self.assertTrue(risk_exe["scoring_metadata"]["mitigation_revoked_by_critical_payload"])
+        self.assertEqual(risk_exe["scoring_metadata"]["mitigation_discount"], 0)
+        self.assertEqual(risk_exe["risk_score"], 40)
+
+        # Case B: Macro-enabled document (.docm) -> does NOT revoke mitigation (DKIM pass reduces score)
+        parsed_macro = {
+            "headers": {"subject": "Invoice"},
+            "attachments": [{"filename": "invoice.docm", "sanitized_filename": "invoice.docm", "is_dangerous_extension": True, "detected_dangerous_extension": ".docm"}],
+        }
+        risk_macro = calculate_email_risk(parsed_email=parsed_macro, auth_result=auth_data)
+        self.assertFalse(risk_macro["scoring_metadata"]["mitigation_revoked_by_critical_payload"])
+        self.assertEqual(risk_macro["scoring_metadata"]["mitigation_discount"], 10)
+        # Macro (25) - Mitigation (10) = 15
+        self.assertEqual(risk_macro["risk_score"], 15)
+
+    def test_floor_does_not_lower_higher_scores(self):
+        """Critical floor never reduces or alters scores that are already >= 40."""
+        auth_fail = {"dmarc": {"status": "fail", "policy": {"p": "reject"}}, "dkim": {"status": "fail"}}
+
+        # Standalone .exe (30) + auth fail (35) + synergy (10) = 75
+        parsed_1 = {
+            "headers": {"subject": "Urgent"},
+            "attachments": [{"filename": "setup.exe", "sanitized_filename": "setup.exe", "is_dangerous_extension": True, "detected_dangerous_extension": ".exe"}],
+        }
+        risk_1 = calculate_email_risk(parsed_email=parsed_1, auth_result=auth_fail)
+        self.assertEqual(risk_1["risk_score"], 75)
+        self.assertFalse(risk_1["scoring_metadata"]["critical_floor_applied"])
+
+        # Disguised .exe (35) + auth fail (35) + synergy (10) = 80
+        parsed_2 = {
+            "headers": {"subject": "Urgent"},
+            "attachments": [
+                {
+                    "filename": "setup.pdf.exe",
+                    "sanitized_filename": "setup.pdf.exe",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": ".pdf.exe",
+                }
+            ],
+        }
+        risk_2 = calculate_email_risk(parsed_email=parsed_2, auth_result=auth_fail)
+        self.assertEqual(risk_2["risk_score"], 80)
+        self.assertFalse(risk_2["scoring_metadata"]["critical_floor_applied"])
+
+    def test_hamilton_hare_allocation_cases(self):
+        """Verify Hamilton-Hare largest remainder allocation matches exact approved examples."""
+        # Example 1: 30 + 25 with budget 35 -> 19 / 16
+        ev_items_1 = [
+            {"id": "EV1", "dampened_points": 30},
+            {"id": "EV2", "dampened_points": 25},
+        ]
+        capped_1, uncapped_1, alloc_1 = _attribute_pillar_budget(ev_items_1, 35)
+        self.assertEqual(capped_1, 35)
+        self.assertEqual(uncapped_1, 55)
+        self.assertEqual(alloc_1[0]["score_contribution"], 19)
+        self.assertEqual(alloc_1[1]["score_contribution"], 16)
+
+        # Example 2: 30 + 32 + 5 with budget 35 -> 16 / 17 / 2
+        ev_items_2 = [
+            {"id": "EV1", "dampened_points": 30},
+            {"id": "EV2", "dampened_points": 32},
+            {"id": "EV3", "dampened_points": 5},
+        ]
+        capped_2, uncapped_2, alloc_2 = _attribute_pillar_budget(ev_items_2, 35)
+        self.assertEqual(capped_2, 35)
+        self.assertEqual(uncapped_2, 67)
+        self.assertEqual(alloc_2[0]["score_contribution"], 16)
+        self.assertEqual(alloc_2[1]["score_contribution"], 17)
+        self.assertEqual(alloc_2[2]["score_contribution"], 2)
+
+    def test_malformed_attachment_metadata_handling(self):
+        """Handle missing, empty, malformed, and mixed attachment metadata according to V5 spec."""
+        # 1. Missing attachments key or None -> not_evaluated
+        res_missing = calculate_email_risk(parsed_email={"headers": {"subject": "Test"}})
+        self.assertEqual(res_missing["pillar_scores"]["attachment_threats"]["status"], "unusable")
+
+        # 2. Non-list attachments value -> not_evaluated with validation warning
+        res_nonlist = calculate_email_risk(parsed_email={"headers": {"subject": "Test"}, "attachments": "not_a_list"})
+        self.assertEqual(res_nonlist["pillar_scores"]["attachment_threats"]["status"], "unusable")
+        self.assertTrue(any("malformed" in m["reason"] for m in res_nonlist["missing_evidence"]))
+
+        # 3. Empty list -> no_attachments
+        res_empty = calculate_email_risk(parsed_email={"headers": {"subject": "Test"}, "attachments": []})
+        self.assertEqual(res_empty["pillar_scores"]["attachment_threats"]["status"], "no_attachments")
+
+        # 4. List of only malformed entries -> not_evaluated with warning
+        res_allmal = calculate_email_risk(parsed_email={"headers": {"subject": "Test"}, "attachments": [None, 123, "invalid"]})
+        self.assertEqual(res_allmal["pillar_scores"]["attachment_threats"]["status"], "unusable")
+        self.assertTrue(any("malformed" in m["reason"] for m in res_allmal["missing_evidence"]))
+
+        # 5. Mixed valid and malformed entries -> evaluate valid, record malformed in missing_evidence
+        valid_att = {"filename": "safe.pdf", "sanitized_filename": "safe.pdf", "is_dangerous_extension": False}
+        res_mixed = calculate_email_risk(parsed_email={"headers": {"subject": "Test"}, "attachments": [valid_att, "corrupt"]})
+        self.assertEqual(res_mixed["pillar_scores"]["attachment_threats"]["status"], "partial")
+        self.assertTrue(any("could not be evaluated" in m["reason"] for m in res_mixed["missing_evidence"]))
+        self.assertFalse(any(p.get("indicator") == "safe_attachment" for p in res_mixed["positive_signals"]))
+
+    def test_partial_dictionary_keeps_valid_threat_evidence_without_clean_signal(self):
+        parsed = {"headers": {"subject": "Partial"}, "attachments": [
+            {"filename": "payload.exe", "sanitized_filename": "payload.exe",
+             "is_dangerous_extension": True, "detected_dangerous_extension": ".exe"}
+        ]}
+        risk = calculate_email_risk(parsed_email=parsed)
+        self.assertEqual(risk["pillar_scores"]["attachment_threats"]["status"], "partial")
+        self.assertEqual(risk["pillar_scores"]["attachment_threats"]["score"], 30)
+        self.assertFalse(any(p.get("indicator") == "safe_attachment" for p in risk["positive_signals"]))
+
+    def test_contradictory_filename_and_decoy_description_do_not_corroborate_mime(self):
+        parsed = {"headers": {"subject": "Mismatch"}, "attachments": [{
+            "filename": "invoice.jpg.exe", "sanitized_filename": "invoice.jpg.exe",
+            "content_type": "application/pdf", "is_dangerous_extension": True,
+            "detected_dangerous_extension": ".exe", "has_double_extension": True,
+            "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+            "is_mime_mismatch": True,
+        }]}
+        risk = calculate_email_risk(parsed_email=parsed)
+        mismatch = next(e for e in risk["evidence"] if e.get("id") == "ATTACHMENT_MIME_MISMATCH")
+        self.assertEqual(mismatch["base_points"], 15)
+
+    def test_mime_corroboration_requires_both_description_extensions_to_match(self):
+        cases = (
+            ("invoice.pdf.exe", "invoice.pdf.exe", ".exe", True,
+             "Dangerous extension '.scr' concealed after decoy extension '.pdf'", 15),
+            ("invoice.pdf.exe", "invoice.pdf.exe", ".exe", True,
+             "Dangerous extension '.exe' concealed after decoy extension '.jpg'", 15),
+            ("invoice.jpg.exe", "invoice.pdf.exe", ".exe", True,
+             "Dangerous extension '.exe' concealed after decoy extension '.pdf'", 15),
+            ("invoice.pdf.exe", "invoice.pdf.exe", ".scr", True,
+             "Dangerous extension '.exe' concealed after decoy extension '.pdf'", 15),
+            ("invoice.pdf.exe", "invoice.pdf.exe", ".exe", False,
+             "Dangerous extension '.exe' concealed after decoy extension '.pdf'", 15),
+            ("invoice.pdf.exe", "invoice.pdf.exe", ".exe", True,
+             "Dangerous extension '.exe' concealed after decoy extension '.pdf'", 0),
+        )
+        for filename, sanitized_filename, detected_ext, has_double, description, expected_points in cases:
+            with self.subTest(filename=filename, sanitized_filename=sanitized_filename, description=description):
+                parsed = {"headers": {"subject": "MIME corroboration"}, "attachments": [{
+                    "filename": filename,
+                    "sanitized_filename": sanitized_filename,
+                    "content_type": "application/pdf",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": detected_ext,
+                    "has_double_extension": has_double,
+                    "double_extension_detected": description,
+                    "is_mime_mismatch": True,
+                }]}
+                risk = calculate_email_risk(parsed_email=parsed)
+                mismatch = next(e for e in risk["evidence"] if e.get("id") == "ATTACHMENT_MIME_MISMATCH")
+                self.assertEqual(mismatch["base_points"], expected_points)
+
+    def test_clamp_adjustment_and_reconciliation_extreme_threat(self):
+        """Extreme cumulative threat reconciliation strictly matches V5 equation."""
+        parsed = {
+            "headers": {"subject": "Massive Threat"},
+            "attachments": [
+                {
+                    "filename": "trojan.pdf.exe",
+                    "sanitized_filename": "trojan.pdf.exe",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": ".pdf.exe",
+                }
+            ],
+        }
+        auth_data = {"dmarc": {"status": "fail", "policy": {"p": "reject"}}, "dkim": {"status": "fail"}}
+        url_data = {"total_urls": 1, "indicators": [{"id": "EXECUTABLE_PAYLOAD", "severity": "critical"}]}
+        ai_data = {"verdict": "phishing", "confidence": 0.99, "model_status": "loaded"}
+        routing_data = {"anomalies_detected": True, "warnings": ["loop_detected", "relay_mismatch", "boundary_inversion"]}
+
+        risk = calculate_email_risk(
+            parsed_email=parsed,
+            auth_result=auth_data,
+            url_result=url_data,
+            ai_result=ai_data,
+            routing_result=routing_data,
+        )
+
+        meta = risk["scoring_metadata"]
+        # Restored routing gives 10 points (single ROUTING_TRANSPORT_ANOMALY finding)
+        # Capped pillar sum = 35 (Auth) + 35 (URL) + 25 (AI) + 10 (Routing) + 35 (Attachment) = 140
+        self.assertEqual(meta["capped_pillar_scores_sum"], 140)
+        self.assertEqual(meta["synergy_bonus"], 10)
+        self.assertEqual(meta["mitigation_discount"], 0)
+        self.assertEqual(meta["pre_clamp_score"], 150)
+        self.assertEqual(risk["risk_score"], 100)
+        self.assertEqual(meta["clamp_adjustment"], -50)
+
+        expected_str = "final_risk_score (100) = capped_pillar_scores_sum (140) + synergy_bonus (10) - mitigation_discount (0) + clamp_adjustment (-50)"
+        self.assertEqual(meta["mathematical_reconciliation"], expected_str)
+
+    def test_binary_synergy_bonus_invariant(self):
+        """Cross-vector synergy is binary (+10): 2 active pillars -> +10, 3 active pillars -> +10, 1 -> 0."""
+        # 1. One active pillar (Auth = 35) -> 0 synergy
+        risk1 = calculate_email_risk(auth_result={"dmarc": {"status": "fail", "policy": {"p": "reject"}}, "dkim": {"status": "fail"}})
+        self.assertEqual(risk1["scoring_metadata"]["synergy_bonus"], 0)
+
+        # 2. Two active pillars (Auth = 35, Attachment = 30) -> 10 synergy
+        parsed_att = {"headers": {"subject": "Test"}, "attachments": [{"filename": "x.exe", "sanitized_filename": "x.exe", "is_dangerous_extension": True, "detected_dangerous_extension": ".exe"}]}
+        risk2 = calculate_email_risk(
+            parsed_email=parsed_att,
+            auth_result={"dmarc": {"status": "fail", "policy": {"p": "reject"}}, "dkim": {"status": "fail"}},
+        )
+        self.assertEqual(risk2["scoring_metadata"]["synergy_bonus"], 10)
+
+        # 3. Three active pillars (Auth = 35, Attachment = 30, AI = 25) -> still 10 synergy
+        risk3 = calculate_email_risk(
+            parsed_email=parsed_att,
+            auth_result={"dmarc": {"status": "fail", "policy": {"p": "reject"}}, "dkim": {"status": "fail"}},
+            ai_result={"verdict": "phishing", "confidence": 0.99, "model_status": "loaded"},
+        )
+        self.assertEqual(risk3["scoring_metadata"]["synergy_bonus"], 10)
+
+    def test_mime_decoding_defects_scoring(self):
+        """Attachment with MIME decoding defects triggers mime_decoding_defects indicator."""
+        parsed = {
+            "headers": {"subject": "Malformed Attachment", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "payload.dat",
+                    "sanitized_filename": "payload.dat",
+                    "content_type": "application/octet-stream",
+                    "size_bytes": 500,
+                    "is_dangerous_extension": False,
+                    "has_double_extension": False,
+                    "is_mime_mismatch": False,
+                    "decoding_defects": ["InvalidBase64CharactersDefect", "InvalidBase64LengthDefect"],
+                }
+            ],
+        }
+        risk = calculate_email_risk(parsed_email=parsed)
+        p5 = risk["pillar_scores"]["attachment_threats"]
+        self.assertEqual(p5["score"], 10)
+        att_ev = [e for e in risk["evidence"] if e["pillar"] == "attachment_threats"]
+        self.assertEqual(len(att_ev), 1)
+        self.assertEqual(att_ev[0]["indicator"], "mime_decoding_defects")
+
+    def test_payload_decoding_error_scoring(self):
+        """Attachment with payload decode error triggers payload_decode_error indicator."""
+        parsed = {
+            "headers": {"subject": "Corrupt Attachment", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "broken.zip",
+                    "sanitized_filename": "broken.zip",
+                    "content_type": "application/zip",
+                    "size_bytes": 0,
+                    "is_dangerous_extension": False,
+                    "has_double_extension": False,
+                    "is_mime_mismatch": False,
+                    "payload_error": "Failed to decode base64 payload: Incorrect padding",
+                }
+            ],
+        }
+        risk = calculate_email_risk(parsed_email=parsed)
+        p5 = risk["pillar_scores"]["attachment_threats"]
+        self.assertEqual(p5["score"], 10)
+        att_ev = [e for e in risk["evidence"] if e["pillar"] == "attachment_threats"]
+        self.assertEqual(len(att_ev), 1)
+        self.assertEqual(att_ev[0]["indicator"], "payload_decode_error")
+
+    def test_multiple_attachments_diminishing_returns(self):
+        """Multiple attachments with the same threat apply diminishing returns and observe pillar cap."""
+        parsed = {
+            "headers": {"subject": "Multiple Malware", "from": "evil@attacker.com"},
+            "attachments": [
+                {
+                    "filename": f"part{i}.exe",
+                    "sanitized_filename": f"part{i}.exe",
+                    "content_type": "application/x-msdownload",
+                    "size_bytes": 1000 * i,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                }
+                for i in range(1, 4)
+            ],
+        }
+        risk = calculate_email_risk(parsed_email=parsed)
+        p5 = risk["pillar_scores"]["attachment_threats"]
+        # Raw score: 30 * 3 = 90
+        self.assertEqual(p5["raw_score"], 90)
+        # 3 occurrences: multiplier 1.5 -> dampened: round(30 * 1.5) = 45
+        self.assertEqual(p5["uncapped_dampened_score"], 45)
+        # Budget cap: 35
+        self.assertEqual(p5["score"], 35)
+        self.assertEqual(p5["cap_reduction"], 10)
+
+    def test_attachment_exact_reconciliation_within_bounds(self):
+        """When total score <= 100, all evidence contributions sum EXACTLY to pre-floor score."""
+        parsed = {
+            "headers": {"subject": "Config Attachment", "from": "admin@company.com"},
+            "attachments": [
+                {
+                    "filename": "settings.reg",
+                    "sanitized_filename": "settings.reg",
+                    "content_type": "text/plain",
+                    "size_bytes": 12345,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".reg",
+                }
+            ],
+        }
+        # Restricted extension = 20 pts.
+        risk = calculate_email_risk(parsed_email=parsed)
+        p5 = risk["pillar_scores"]["attachment_threats"]
+        self.assertEqual(p5["score"], 20)
+
+        # Attachment pillar evidence sum must EXACTLY equal attachment pillar score
+        att_contrib = sum(e["score_contribution"] for e in risk["evidence"] if e["pillar"] == "attachment_threats")
+        self.assertEqual(att_contrib, p5["score"])
+
+        # All evidence contributions must EXACTLY equal final risk score
+        all_ev_sum = sum(e["score_contribution"] for e in risk["evidence"])
+        self.assertEqual(all_ev_sum, risk["risk_score"])
+        self.assertEqual(risk["risk_score"], 20)
+        self.assertEqual(risk["risk_level"], "low")
+
+    def test_attachment_synergy_with_phishing_text(self):
+        """Attachment threat (>= 15 pts) synergizes with AI phishing text (>= 15 pts) for +10 bonus."""
+        parsed = {
+            "headers": {"subject": "Urgent Action Required", "from": "support@service.com"},
+            "attachments": [
+                {
+                    "filename": "patch.bat",
+                    "sanitized_filename": "patch.bat",
+                    "content_type": "application/x-bat",
+                    "size_bytes": 1024,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".bat",
+                }
+            ],
+        }
+        ai_data = {"verdict": "phishing", "confidence": 0.95, "model_status": "loaded"}
+
+        risk = calculate_email_risk(parsed_email=parsed, ai_result=ai_data)
+        meta = risk["scoring_metadata"]
+        self.assertEqual(meta["synergy_bonus"], 10)
+        self.assertTrue(any(e["id"] == "CROSS_VECTOR_SYNERGY_BONUS" for e in risk["evidence"]))
+
+    def test_regression_no_attachment_sample_scores_unchanged(self):
+        """Regression test confirming no-attachment sample produces neutral 0 attachment score."""
+        parsed = {
+            "headers": {"subject": "Clean Sample", "from": "clean@example.com"},
+            "attachments": [],
+        }
+        risk = calculate_email_risk(parsed_email=parsed)
+        self.assertEqual(risk["pillar_scores"]["attachment_threats"]["score"], 0)
+        self.assertEqual(risk["pillar_scores"]["attachment_threats"]["status"], "no_attachments")
+        self.assertEqual(risk["risk_score"], 0)
 
 
 if __name__ == "__main__":

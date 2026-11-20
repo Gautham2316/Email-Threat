@@ -34,7 +34,9 @@ VERSION: 1.0.0
 from __future__ import annotations
 
 import html
+import mimetypes
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -336,7 +338,7 @@ def _create_styles() -> dict[str, ParagraphStyle]:
 def _build_header_card(
     case_id: Optional[str],
     generated_at: str,
-    risk_score: int,
+    risk_score: int | str,
     risk_level: str,
     verdict_title: str,
     styles: dict[str, ParagraphStyle],
@@ -442,6 +444,12 @@ def _build_metadata_section(
     file_meta = email_data.get("file_metadata", {})
     email_meta = email_data.get("email_metadata", {})
     headers = email_data.get("headers", {})
+    if not isinstance(file_meta, dict):
+        file_meta = {}
+    if not isinstance(email_meta, dict):
+        email_meta = {}
+    if not isinstance(headers, dict):
+        headers = {}
 
     from_val = email_meta.get("from") or headers.get("from") or "Unknown"
     to_val = email_meta.get("to") or headers.get("to") or "Unknown"
@@ -453,7 +461,10 @@ def _build_metadata_section(
     return_path = email_meta.get("return_path") or headers.get("return-path") or "Not Present"
 
     file_name = file_meta.get("filename") or "uploaded_email.eml"
-    file_size = file_meta.get("file_size_bytes") or file_meta.get("size_bytes") or 0
+    file_size_raw = file_meta.get("file_size_bytes")
+    if file_size_raw is None:
+        file_size_raw = file_meta.get("size_bytes")
+    file_size = _format_attachment_size(file_size_raw)
     file_sha256 = file_meta.get("sha256") or file_meta.get("hash_sha256")
     if not file_sha256:
         rb = email_data.get("raw_bytes")
@@ -481,7 +492,7 @@ def _build_metadata_section(
             Paragraph("<b>From:</b>", styles["TableCellBold"]),
             Paragraph(_safe_xml(from_val, max_len=200), styles["TableCell"]),
             Paragraph("<b>File Size:</b>", styles["TableCellBold"]),
-            Paragraph(f"{file_size:,} bytes", styles["TableCell"]),
+            Paragraph(_safe_xml(file_size), styles["TableCell"]),
         ],
         [
             Paragraph("<b>Return-Path:</b>", styles["TableCellBold"]),
@@ -529,7 +540,9 @@ def _build_pillars_summary_table(
     story: list[Any] = []
     story.append(Paragraph("2. FOUR-PILLAR THREAT VECTOR BREAKDOWN", styles["SectionHeader"]))
 
-    pillar_data = risk_data.get("pillar_scores", {})
+    pillar_data = risk_data.get("pillar_scores") if isinstance(risk_data, dict) else {}
+    if not isinstance(pillar_data, dict):
+        pillar_data = {}
 
     headers = [
         Paragraph("Forensic Pillar Vector", styles["TableHeader"]),
@@ -548,46 +561,65 @@ def _build_pillars_summary_table(
         ("ai_content_analysis", "3. AI Semantic & Phishing Intent Analysis"),
         ("routing_transport", "4. Routing Transport & Network Topology"),
     ]
+    if "attachment_threats" in pillar_data:
+        pillar_labels.append(("attachment_threats", "5. Attachment Threat Heuristics"))
 
     total_capped = 0
     total_budget = 0
     total_uncapped = 0
     total_cap_reduction = 0
     total_signals = 0
+    totals_verifiable = True
 
     for key, label in pillar_labels:
         info = pillar_data.get(key, {})
-        score = info.get("score", 0)
-        max_b = info.get("max_possible", 0)
-        uncapped = info.get("uncapped_dampened_score", score)
-        cap_red = info.get("cap_reduction", 0)
-        sig_cnt = info.get("signals_count", 0)
-        status = info.get("status", "evaluated")
-
-        total_capped += score
-        total_budget += max_b
-        total_uncapped += uncapped
-        total_cap_reduction += cap_red
-        total_signals += sig_cnt
+        if not isinstance(info, dict):
+            info = {}
+        score = _safe_numeric_score(info.get("score"))
+        max_b = _safe_numeric_score(info.get("max_possible"))
+        uncapped = _safe_numeric_score(info.get("uncapped_dampened_score"))
+        cap_red = _safe_numeric_score(info.get("cap_reduction"))
+        sig_cnt = _safe_numeric_score(info.get("signals_count"))
+        row_valid = all(value is not None for value in (score, max_b, uncapped, cap_red, sig_cnt))
+        if row_valid:
+            assert score is not None and max_b is not None and uncapped is not None
+            assert cap_red is not None and sig_cnt is not None
+            row_valid = score <= max_b and uncapped >= score and cap_red == uncapped - score
+        if row_valid:
+            assert score is not None and max_b is not None and uncapped is not None
+            assert cap_red is not None and sig_cnt is not None
+            total_capped += score
+            total_budget += max_b
+            total_uncapped += uncapped
+            total_cap_reduction += cap_red
+            total_signals += sig_cnt
+            status = info.get("status") if isinstance(info.get("status"), str) and info.get("status") else "unavailable"
+        else:
+            totals_verifiable = False
+            status = "INVALID"
 
         rows.append([
             Paragraph(f"<b>{_safe_xml(label)}</b>", styles["TableCellBold"]),
-            Paragraph(f"<b>{score}</b>", styles["TableCellBold"]),
-            Paragraph(f"{max_b}", styles["TableCell"]),
-            Paragraph(f"{uncapped}", styles["TableCell"]),
-            Paragraph(f"-{cap_red}" if cap_red > 0 else "0", styles["TableCell"]),
-            Paragraph(f"{sig_cnt}", styles["TableCell"]),
+            Paragraph(f"<b>{score if row_valid else 'Unavailable'}</b>", styles["TableCellBold"]),
+            Paragraph(f"{max_b if row_valid else 'Unavailable'}", styles["TableCell"]),
+            Paragraph(f"{uncapped if row_valid else 'Unavailable'}", styles["TableCell"]),
+            Paragraph(f"-{cap_red}" if row_valid and cap_red is not None and cap_red > 0 else ("0" if row_valid else "Unavailable"), styles["TableCell"]),
+            Paragraph(f"{sig_cnt if row_valid else 'Unavailable'}", styles["TableCell"]),
             Paragraph(_safe_xml(status), styles["TableCell"]),
         ])
 
     # Totals Row
+    if totals_verifiable:
+        total_displays = (total_capped, total_budget, total_uncapped, total_cap_reduction, total_signals)
+    else:
+        total_displays = ("Unavailable",) * 5
     rows.append([
         Paragraph("<b>CUMULATIVE PILLAR TOTALS:</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{total_capped}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{total_budget}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{total_uncapped}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>-{total_cap_reduction}</b>" if total_cap_reduction > 0 else "<b>0</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{total_signals}</b>", styles["TableCellBold"]),
+        Paragraph(f"<b>{total_displays[0]}</b>", styles["TableCellBold"]),
+        Paragraph(f"<b>{total_displays[1]}</b>", styles["TableCellBold"]),
+        Paragraph(f"<b>{total_displays[2]}</b>", styles["TableCellBold"]),
+        Paragraph(f"<b>-{total_cap_reduction}</b>" if totals_verifiable and total_cap_reduction > 0 else ("<b>0</b>" if totals_verifiable else "<b>Unavailable</b>"), styles["TableCellBold"]),
+        Paragraph(f"<b>{total_displays[4]}</b>", styles["TableCellBold"]),
         Paragraph("<b>—</b>", styles["TableCellBold"]),
     ])
 
@@ -752,6 +784,10 @@ def _build_auth_section(
     if email_data and isinstance(email_data, dict):
         email_meta = email_data.get("email_metadata", {})
         headers = email_data.get("headers", {})
+        if not isinstance(email_meta, dict):
+            email_meta = {}
+        if not isinstance(headers, dict):
+            headers = {}
         from_raw = email_meta.get("from") or headers.get("from") or email_data.get("from")
         return_path_raw = email_meta.get("return_path") or headers.get("return-path") or email_data.get("return_path")
 
@@ -1026,6 +1062,571 @@ def _build_url_section(
     return story
 
 
+DECOY_EXTENSIONS: frozenset[str] = frozenset({
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".txt", ".rtf", ".csv", ".jpg", ".jpeg", ".png", ".gif",
+    ".mp3", ".mp4", ".zip", ".rar", ".7z",
+})
+
+DECOY_MIME_MAP: dict[str, frozenset[str]] = {
+    ".pdf": frozenset({"application/pdf", "application/x-pdf"}),
+    ".doc": frozenset({"application/msword", "application/doc", "application/vnd.msword"}),
+    ".docx": frozenset({
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/msword",
+        "application/vnd.ms-word.document.12",
+    }),
+    ".xls": frozenset({"application/vnd.ms-excel", "application/msexcel", "application/excel"}),
+    ".xlsx": frozenset({
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-excel",
+    }),
+    ".ppt": frozenset({"application/vnd.ms-powerpoint", "application/mspowerpoint", "application/powerpoint"}),
+    ".pptx": frozenset({
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.ms-powerpoint",
+    }),
+    ".txt": frozenset({"text/plain"}),
+    ".rtf": frozenset({"application/rtf", "text/rtf", "application/x-rtf", "text/richtext"}),
+    ".csv": frozenset({"text/csv", "application/csv", "text/plain", "application/vnd.ms-excel"}),
+    ".jpg": frozenset({"image/jpeg", "image/jpg", "image/pjpeg"}),
+    ".jpeg": frozenset({"image/jpeg", "image/jpg", "image/pjpeg"}),
+    ".png": frozenset({"image/png", "image/x-png"}),
+    ".gif": frozenset({"image/gif"}),
+    ".mp3": frozenset({"audio/mpeg", "audio/mp3", "audio/x-mpeg"}),
+    ".mp4": frozenset({"video/mp4", "application/mp4"}),
+    ".zip": frozenset({"application/zip", "application/x-zip-compressed", "application/x-zip"}),
+    ".rar": frozenset({"application/vnd.rar", "application/x-rar-compressed", "application/x-rar"}),
+    ".7z": frozenset({"application/x-7z-compressed"}),
+}
+
+
+def _extract_double_extension_parts(att: dict[str, Any]) -> tuple[str, str] | None:
+    """Return Phase 1's outer/decoy extensions only when all filename metadata agrees."""
+    description = att.get("double_extension_detected")
+    if not isinstance(description, str):
+        return None
+    match = re.fullmatch(
+        r"\s*Dangerous extension ['\"](\.[a-zA-Z0-9]+)['\"] concealed after decoy extension ['\"](\.[a-zA-Z0-9]+)['\"]\s*",
+        description,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    described_outer, described_decoy = (part.lower() for part in match.groups())
+    if described_decoy not in DECOY_EXTENSIONS:
+        return None
+
+    if att.get("is_dangerous_extension") is not True or att.get("has_double_extension") is not True:
+        return None
+    detected_outer = att.get("detected_dangerous_extension")
+    if not isinstance(detected_outer, str) or detected_outer.lower() != described_outer:
+        return None
+
+    names = [att.get("sanitized_filename")]
+    original_name = att.get("filename")
+    if original_name is not None:
+        if not isinstance(original_name, str):
+            return None
+        names.append(original_name)
+
+    filename_sequences: list[tuple[str, ...]] = []
+    for name in names:
+        if not isinstance(name, str) or not name:
+            return None
+        basename = os.path.basename(name.replace("\\", "/"))
+        tokens = [token.strip().lower() for token in basename.split(".") if token.strip()]
+        if len(tokens) < 3:
+            return None
+        sequence = tuple(f".{token}" for token in tokens[1:])
+        filename_sequences.append(sequence)
+        outer_ext = f".{tokens[-1]}"
+        decoy_candidates = [f".{token}" for token in tokens[1:-1] if f".{token}" in DECOY_EXTENSIONS]
+        if outer_ext != described_outer or not decoy_candidates or decoy_candidates[0] != described_decoy:
+            return None
+
+    if any(sequence != filename_sequences[0] for sequence in filename_sequences[1:]):
+        return None
+    return described_outer, described_decoy
+
+
+def _mime_corroborates_decoy(content_type: str | None, decoy_ext: str | None) -> bool:
+    """Check if declared Content-Type genuinely and exactly matches the deceptive decoy extension.
+
+    Normalizes declared MIME type by removing parameters (e.g. '; charset=utf-8') and trimming whitespace.
+    Requires exact membership in DECOY_MIME_MAP without permissive startswith() or OS-dependent guessing.
+    """
+    if not content_type or not decoy_ext:
+        return False
+    # Normalize declared MIME type
+    ctype = str(content_type).lower().split(";")[0].strip()
+    decoy = str(decoy_ext).lower().strip()
+
+    known = DECOY_MIME_MAP.get(decoy)
+    if known is not None and ctype in known:
+        return True
+
+    return False
+
+
+def _safe_numeric_score(val: Any) -> int | None:
+    """Validate and convert numeric score, strictly rejecting booleans, negatives, non-numeric types, NaN, and inf."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        import math
+        if math.isnan(val) or math.isinf(val) or val < 0:
+            return None
+        return int(round(val))
+    if isinstance(val, str):
+        try:
+            cleaned = val.strip().lstrip("+").rstrip("pts").strip()
+            num = float(cleaned)
+            import math
+            if math.isnan(num) or math.isinf(num) or num < 0:
+                return None
+            return int(round(num))
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
+def _safe_composite_score(val: Any) -> int | None:
+    """Validate the composite score range in addition to its numeric representation."""
+    parsed = _safe_numeric_score(val)
+    if parsed is None or parsed > 100:
+        return None
+    if isinstance(val, (int, float)) and val > 100:
+        return None
+    if isinstance(val, str):
+        try:
+            raw_value = float(val.strip().lstrip("+").rstrip("pts").strip())
+        except (ValueError, TypeError):
+            return None
+        if raw_value > 100:
+            return None
+    return parsed
+
+
+def _safe_ledger_integer(val: Any, *, allow_negative: bool = False) -> int | None:
+    """Accept only exact integer ledger values; booleans, strings and floats are not ledger points."""
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    if not allow_negative and val < 0:
+        return None
+    return val
+
+
+def _format_attachment_size(size_raw: Any) -> str:
+    """Format attachment payload size, strictly rejecting booleans, negatives, non-numeric types, NaN, and inf."""
+    if isinstance(size_raw, bool) or size_raw is None:
+        return "Unavailable"
+    if not isinstance(size_raw, (int, float)):
+        return "Unavailable"
+    import math
+    if math.isnan(size_raw) or math.isinf(size_raw) or size_raw < 0:
+        return "Unavailable"
+    size_int = int(round(size_raw))
+    if size_int < 1024:
+        return f"{size_int:,} bytes"
+    elif size_int < 1024 * 1024:
+        return f"{size_int:,} bytes ({size_int / 1024:.1f} KB)"
+    else:
+        return f"{size_int:,} bytes ({size_int / (1024 * 1024):.1f} MB)"
+
+
+def _safe_signed_numeric_adjustment(val: Any) -> int | None:
+    """Validate a finite numeric ledger adjustment while allowing legitimate negative values."""
+    if isinstance(val, bool) or val is None or not isinstance(val, (int, float)):
+        return None
+    import math
+    if math.isnan(val) or math.isinf(val):
+        return None
+    return int(round(val))
+
+
+_ATTACHMENT_FIELD_TYPES: dict[str, tuple[type, ...]] = {
+    "filename": (str, type(None)), "sanitized_filename": (str,), "content_type": (str,),
+    "content_disposition": (str, type(None)), "size_bytes": (int,), "sha256": (str, type(None)),
+    "is_dangerous_extension": (bool,), "detected_dangerous_extension": (str, type(None)),
+    "has_double_extension": (bool,), "double_extension_detected": (str, type(None)),
+    "is_mime_mismatch": (bool,), "mime_mismatch_details": (str, type(None)),
+    "is_inline": (bool,), "content_id": (str, type(None)), "is_nameless": (bool,),
+    "payload_error": (str, type(None)), "decoding_defects": (list,),
+}
+
+
+def _normalize_attachment_record(record: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Keep correctly typed Phase 1 fields and report missing/invalid structure; None remains valid."""
+    normalized: dict[str, Any] = {}
+    issues: list[str] = []
+    for field, accepted_types in _ATTACHMENT_FIELD_TYPES.items():
+        if field not in record:
+            issues.append(f"missing {field}")
+            continue
+        value = record[field]
+        if not isinstance(value, accepted_types) or (field == "size_bytes" and (isinstance(value, bool) or value < 0)):
+            issues.append(f"invalid {field}")
+            continue
+        if field == "decoding_defects" and any(not isinstance(d, str) for d in value):
+            issues.append("invalid decoding_defects")
+            value = [d for d in value if isinstance(d, str)]
+        normalized[field] = value
+    normalized["_metadata_complete"] = not issues
+    normalized["_metadata_issues"] = issues
+    return normalized, issues
+
+
+def _build_attachment_section(
+    email_data: Optional[dict[str, Any]],
+    styles: dict[str, ParagraphStyle],
+    *,
+    risk_data: Optional[dict[str, Any]] = None,
+) -> list[Any]:
+    """File attachment forensics, hash integrity, and payload threat analysis."""
+    story: list[Any] = []
+    story.append(Paragraph("FILE ATTACHMENT EVIDENCE & FORENSIC HEURISTICS", styles["SectionHeader"]))
+
+    # 1. Distinguish missing or invalid container from valid empty list
+    if (
+        email_data is None
+        or not isinstance(email_data, dict)
+        or "attachments" not in email_data
+        or email_data.get("attachments") is None
+        or not isinstance(email_data.get("attachments"), list)
+    ):
+        unavailable_box = Table(
+            [[
+                Paragraph(
+                    "<b>Attachment Integrity Status:</b> ATTACHMENT DATA UNAVAILABLE<br/>"
+                    "<i>Attachment metadata was not provided or could not be evaluated from the email data structure. "
+                    "Forensic risk scoring treated attachment evaluation as unavailable.</i>",
+                    styles["TableCell"],
+                )
+            ]],
+            colWidths=[USABLE_WIDTH],
+        )
+        unavailable_box.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), COLOR_BG_CARD),
+                ("BOX", (0, 0), (-1, -1), 0.75, COLOR_BORDER),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ])
+        )
+        story.append(unavailable_box)
+        story.append(Spacer(1, 6))
+        return story
+
+    att_raw: list[Any] = email_data.get("attachments")  # type: ignore
+
+    # 2. Confirmed empty attachment list
+    if len(att_raw) == 0:
+        clean_box = Table(
+            [[
+                Paragraph(
+                    "<b>Attachment Integrity Status:</b> NO ATTACHMENTS DETECTED<br/>"
+                    "<i>No file attachments or payload streams were present in this email message artifact. "
+                    "Forensic risk scoring evaluated message content and headers without attachment risk penalties.</i>",
+                    styles["TableCell"],
+                )
+            ]],
+            colWidths=[USABLE_WIDTH],
+        )
+        clean_box.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), COLOR_BG_CARD),
+                ("BOX", (0, 0), (-1, -1), 0.75, COLOR_BORDER),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ])
+        )
+        story.append(clean_box)
+        story.append(Spacer(1, 6))
+        return story
+
+    # 3. Validate each record against the Phase 1 schema, preserving usable fields.
+    valid_attachments: list[dict[str, Any]] = []
+    incomplete_count = 0
+    malformed_count = 0
+    for item in att_raw:
+        if not isinstance(item, dict):
+            malformed_count += 1
+            continue
+        normalized, issues = _normalize_attachment_record(item)
+        valid_attachments.append(normalized)
+        if issues:
+            incomplete_count += 1
+
+    # All records are malformed non-dictionary objects
+    if len(valid_attachments) == 0:
+        malformed_box = Table(
+            [[
+                Paragraph(
+                    "<b>Attachment Integrity Status:</b> ATTACHMENT DATA UNAVAILABLE<br/>"
+                    f"<i>Attachment metadata could not be rendered because all entries in the attachment container "
+                    f"are malformed non-dictionary records ({malformed_count} invalid record(s)).</i>",
+                    styles["TableCell"],
+                )
+            ]],
+            colWidths=[USABLE_WIDTH],
+        )
+        malformed_box.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), COLOR_BG_CARD),
+                ("BOX", (0, 0), (-1, -1), 0.75, COLOR_BORDER),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ])
+        )
+        story.append(malformed_box)
+        story.append(Spacer(1, 6))
+        return story
+
+    # Partial metadata is explicitly distinguished from a complete evaluation.
+    if malformed_count > 0 or incomplete_count > 0:
+        partial_count = malformed_count + incomplete_count
+        notice_box = Table(
+            [[
+                Paragraph(
+                    f"<b>Attachment Evaluation:</b> PARTIAL ATTACHMENT EVALUATION. {partial_count} record(s) have incomplete or malformed metadata. "
+                    "Conclusions are limited to available fields.",
+                    styles["TableCell"],
+                )
+            ]],
+            colWidths=[USABLE_WIDTH],
+        )
+        notice_box.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#fffbeb")),
+                ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#fde68a")),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ])
+        )
+        story.append(notice_box)
+        story.append(Spacer(1, 3))
+
+    # Count statistics across valid attachments
+    dangerous_cnt = sum(1 for a in valid_attachments if a.get("is_dangerous_extension"))
+    double_cnt = sum(1 for a in valid_attachments if a.get("has_double_extension"))
+    mismatch_cnt = sum(1 for a in valid_attachments if a.get("is_mime_mismatch"))
+    defect_cnt = 0
+    for a in valid_attachments:
+        d_val = a.get("decoding_defects")
+        if isinstance(d_val, list):
+            defect_cnt += len(d_val)
+    error_cnt = sum(1 for a in valid_attachments if a.get("payload_error"))
+
+    # Extract overall attachment pillar score from risk_data defensively
+    att_pillar_score: int | None = None
+    if isinstance(risk_data, dict):
+        p_scores = risk_data.get("pillar_scores")
+        if isinstance(p_scores, dict):
+            att_entry = p_scores.get("attachment_threats")
+            if isinstance(att_entry, dict):
+                att_pillar_score = _safe_numeric_score(att_entry.get("score"))
+            elif att_entry is not None:
+                att_pillar_score = _safe_numeric_score(att_entry)
+
+        if att_pillar_score is None:
+            ev_list = risk_data.get("evidence")
+            if isinstance(ev_list, list):
+                total_ev = 0
+                has_ev = False
+                for e in ev_list:
+                    if isinstance(e, dict) and (e.get("pillar") == "attachment_threats" or "ATTACHMENT" in str(e.get("id", ""))):
+                        contrib = _safe_numeric_score(e.get("score_contribution"))
+                        if contrib is None:
+                            contrib = _safe_numeric_score(e.get("effective_contribution"))
+                        if contrib is not None:
+                            total_ev += contrib
+                            has_ev = True
+                if has_ev:
+                    att_pillar_score = total_ev
+
+    pillar_score_display = f"+{att_pillar_score} pts" if att_pillar_score is not None else "Unavailable"
+
+    # Summary Overview Card
+    summary_html = (
+        f"<b>Attachment Records Shown:</b> {len(valid_attachments)} | "
+        f"<b>Dangerous Extensions:</b> {dangerous_cnt} | "
+        f"<b>Double Extensions:</b> {double_cnt} | "
+        f"<b>MIME Mismatches:</b> {mismatch_cnt} | "
+        f"<b>Decoding Anomalies:</b> {defect_cnt + error_cnt} | "
+        f"<b>Pillar Risk Score:</b> {pillar_score_display}"
+    )
+    summary_box = Table(
+        [[Paragraph(summary_html, styles["TableCell"])]],
+        colWidths=[USABLE_WIDTH],
+    )
+    summary_box.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), COLOR_BG_CARD),
+            ("BOX", (0, 0), (-1, -1), 0.75, COLOR_BORDER),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ])
+    )
+    story.append(summary_box)
+    story.append(Spacer(1, 4))
+
+    # Render each attachment card
+    for idx, att in enumerate(valid_attachments, start=1):
+        orig_name = str(att.get("filename") or "(Unnamed Attachment)")
+        sanitized_name = str(att.get("sanitized_filename") or orig_name)
+        ctype = str(att.get("content_type") or "").strip()
+        if not ctype:
+            m_det = att.get("mime_mismatch_details")
+            if isinstance(m_det, dict):
+                ctype = str(m_det.get("declared") or "").strip()
+            elif isinstance(m_det, str):
+                m = re.search(r"MIME type ['\"]?([^'\";\s]+)", m_det, re.IGNORECASE)
+                if m:
+                    ctype = m.group(1).strip()
+        if not ctype:
+            ctype = "Unavailable"
+
+        disposition = str(att.get("content_disposition") or "attachment")
+        size_str = _format_attachment_size(att.get("size_bytes"))
+        sha256 = str(att.get("sha256") or "Not Computed")
+
+        is_dangerous = att.get("is_dangerous_extension") is True
+        det_ext = str(att.get("detected_dangerous_extension") or "")
+        if not det_ext and is_dangerous:
+            _, ext = os.path.splitext(sanitized_name.lower())
+            det_ext = ext
+        dang_status = f"<font color='{COLOR_CRITICAL.hexval()}'><b>FLAGGED ({_safe_xml(det_ext.lower())})</b></font>" if is_dangerous else ("NO EXTENSION FLAG" if "is_dangerous_extension" in att else "UNAVAILABLE")
+
+        has_double = att.get("has_double_extension") is True
+        double_ext = str(att.get("double_extension_detected") or "")
+        double_status = f"<font color='{COLOR_HIGH.hexval()}'><b>FLAGGED ({_safe_xml(double_ext.lower())})</b></font>" if has_double else ("NO EXTENSION FLAG" if "has_double_extension" in att else "UNAVAILABLE")
+
+        is_mismatch = att.get("is_mime_mismatch") is True
+        is_corroborating = False
+        if is_mismatch and has_double:
+            extension_parts = _extract_double_extension_parts(att)
+            if extension_parts and _mime_corroborates_decoy(ctype, extension_parts[1]):
+                is_corroborating = True
+
+        if is_mismatch:
+            if is_corroborating:
+                mismatch_status = f"<font color='{COLOR_HIGH.hexval()}'><b>FLAGGED (Corroborating, 0 pts)</b></font>"
+            else:
+                mismatch_status = f"<font color='{COLOR_HIGH.hexval()}'><b>MISMATCH DETECTED</b></font>"
+        else:
+            mismatch_status = "ALIGNED" if "is_mime_mismatch" in att else "UNAVAILABLE"
+
+        defects_val = att.get("decoding_defects")
+        defects_list = defects_val if isinstance(defects_val, list) else []
+        payload_err = att.get("payload_error")
+        if defects_list or payload_err:
+            defect_labels = []
+            if defects_list:
+                defect_labels.append(f"{len(defects_list)} defect(s)")
+            if payload_err:
+                defect_labels.append("Payload error")
+            defect_status = f"<font color='{COLOR_MEDIUM.hexval()}'><b>FLAGGED ({_safe_xml(', '.join(defect_labels))})</b></font>"
+        else:
+            defect_status = "No decoding defects reported" if "decoding_defects" in att else "UNAVAILABLE"
+
+        if is_dangerous or has_double or is_mismatch or defects_list or payload_err:
+            verdict_color = COLOR_CRITICAL if is_dangerous else (COLOR_HIGH if has_double else COLOR_MEDIUM)
+            verdict_text = "SUSPICIOUS ATTACHMENT"
+        elif not att.get("_metadata_complete"):
+            verdict_color = COLOR_MEDIUM
+            verdict_text = "EVALUATION INCOMPLETE"
+        else:
+            verdict_color = COLOR_NONE
+            verdict_text = "NO CONFIGURED FLAGS DETECTED"
+
+        if att_pillar_score is None:
+            contrib_str = "Unavailable"
+        elif len(valid_attachments) == 1:
+            contrib_str = f"<b>+{att_pillar_score} pts</b>" if att_pillar_score > 0 else "0 pts"
+        else:
+            contrib_str = f"+{att_pillar_score} pts (Section Total)" if att_pillar_score > 0 else "0 pts (Section Total)"
+
+        card_rows = [
+            [
+                Paragraph(f"<b>Attachment #{idx}:</b>", styles["TableCellBold"]),
+                Paragraph(_safe_xml(orig_name, max_len=60), styles["TableCell"]),
+                Paragraph("<b>Sanitized Name:</b>", styles["TableCellBold"]),
+                Paragraph(_safe_xml(sanitized_name, max_len=60), styles["TableCell"]),
+            ],
+            [
+                Paragraph("<b>MIME Type:</b>", styles["TableCellBold"]),
+                Paragraph(_safe_xml(ctype, max_len=45), styles["TableCell"]),
+                Paragraph("<b>Disposition:</b>", styles["TableCellBold"]),
+                Paragraph(_safe_xml(disposition, max_len=30), styles["TableCell"]),
+            ],
+            [
+                Paragraph("<b>Payload Size:</b>", styles["TableCellBold"]),
+                Paragraph(size_str, styles["TableCell"]),
+                Paragraph("<b>SHA-256 Digest:</b>", styles["TableCellBold"]),
+                Paragraph(f"<font size=5.5>{_safe_xml(sha256, max_len=64)}</font>", styles["MonoSmall"]),
+            ],
+            [
+                Paragraph("<b>Extension Audit:</b>", styles["TableCellBold"]),
+                Paragraph(dang_status, styles["TableCell"]),
+                Paragraph("<b>Double Extension:</b>", styles["TableCellBold"]),
+                Paragraph(double_status, styles["TableCell"]),
+            ],
+            [
+                Paragraph("<b>MIME Consistency:</b>", styles["TableCellBold"]),
+                Paragraph(mismatch_status, styles["TableCell"]),
+                Paragraph("<b>Decoding Integrity:</b>", styles["TableCellBold"]),
+                Paragraph(defect_status, styles["TableCell"]),
+            ],
+            [
+                Paragraph("<b>Pillar Contribution:</b>", styles["TableCellBold"]),
+                Paragraph(contrib_str, styles["TableCellBold"] if (len(valid_attachments) == 1 and att_pillar_score is not None and att_pillar_score > 0) else styles["TableCell"]),
+                Paragraph("<b>Forensic Verdict:</b>", styles["TableCellBold"]),
+                Paragraph(f"<font color='{verdict_color.hexval()}'><b>{verdict_text}</b></font>", styles["TableCellBold"]),
+            ],
+        ]
+
+        card_table = Table(card_rows, colWidths=[105, 165, 105, 165])
+        card_table.setStyle(
+            TableStyle([
+                ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
+                ("BACKGROUND", (0, 0), (0, -1), COLOR_BG_ALT),
+                ("BACKGROUND", (2, 0), (2, -1), COLOR_BG_ALT),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
+            ])
+        )
+        story.append(KeepTogether([card_table, Spacer(1, 4)]))
+
+    # Forensic footnote clearly stating static heuristic scope
+    story.append(
+        Paragraph(
+            "<i>Forensic Note: Attachment analysis performs metadata-based heuristics, file-naming pattern checks, "
+            "and decoding-integrity verification. It does NOT perform full malware scanning, antivirus signature inspection, "
+            "sandbox dynamic execution, or deep file-content inspection. In accordance with defensive cybersecurity restrictions, "
+            "attachment payloads were decoded strictly in-memory for hash and metadata computation, and were never executed, "
+            "unpacked, or written to disk.</i>",
+            styles["Caption"],
+        )
+    )
+    story.append(Spacer(1, 6))
+    return story
+
+
+
 def _build_routing_section(
     routing_data: Optional[dict[str, Any]],
     styles: dict[str, ParagraphStyle],
@@ -1260,11 +1861,26 @@ def _build_evidence_chain_table(
 ) -> list[Any]:
     """Complete, auditable forensic evidence chain with exact point reconciliation."""
     story: list[Any] = []
-    story.append(Paragraph("7. MATHEMATICALLY AUDITABLE EVIDENCE CHAIN", styles["SectionHeader"]))
+    story.append(Paragraph("7. EVIDENCE LEDGER & RECONCILIATION STATUS", styles["SectionHeader"]))
 
-    evidence_list = risk_data.get("evidence", [])
+    evidence_list = risk_data.get("evidence") if isinstance(risk_data, dict) else []
+    final_score = _safe_composite_score(risk_data.get("risk_score")) if isinstance(risk_data, dict) else None
+    if not isinstance(evidence_list, list):
+        if final_score is None:
+            empty_ledger_text = "<i>Evidence ledger unavailable; invalid composite risk score prevents reconciliation.</i>"
+        else:
+            empty_ledger_text = "<i>Evidence ledger unavailable; no valid evidence list was supplied.</i>"
+        story.append(Paragraph(empty_ledger_text, styles["Body"]))
+        story.append(Spacer(1, 6))
+        return story
     if not evidence_list:
-        story.append(Paragraph("<i>No negative or corroborating risk indicators triggered.</i>", styles["Body"]))
+        if final_score is None:
+            empty_ledger_text = "<i>Evidence ledger unavailable; invalid composite risk score prevents reconciliation.</i>"
+        elif final_score == 0:
+            empty_ledger_text = "<i>No evidence entries were recorded; no risk indicators contributed to the score.</i>"
+        else:
+            empty_ledger_text = "<i>Evidence ledger unavailable; the nonzero score has no supporting evidence entries.</i>"
+        story.append(Paragraph(empty_ledger_text, styles["Body"]))
         story.append(Spacer(1, 6))
         return story
 
@@ -1284,60 +1900,181 @@ def _build_evidence_chain_table(
     tot_raw = 0
     tot_damp = 0
     tot_cap_adj = 0
+    ledger_verifiable = True
     tot_contrib = 0
+    malformed_count = 0
+    invalid_row_count = 0
 
     for e in evidence_list:
-        pillar = e.get("pillar", "general")
-        ind = e.get("indicator") or e.get("id") or "unknown"
-        sev = str(e.get("severity", "low"))[:4].upper()
-        cnt = e.get("occurrence_count", 1)
-        raw_p = e.get("raw_points", 0)
-        damp_p = e.get("dampened_points", raw_p)
-        cap_adj = e.get("pillar_cap_reduction", 0)
-        contrib = e.get("score_contribution", e.get("effective_contribution", damp_p))
-        expl = e.get("explanation") or e.get("description") or e.get("title") or ""
+        if not isinstance(e, dict):
+            ledger_verifiable = False
+            malformed_count += 1
+            continue
+        pillar_raw = e.get("pillar")
+        indicator_raw = e.get("indicator") or e.get("id")
+        severity_raw = e.get("severity")
+        rationale_raw = e.get("explanation") or e.get("description") or e.get("title")
+        pillar = pillar_raw if isinstance(pillar_raw, str) and pillar_raw else "Unavailable"
+        ind = indicator_raw if isinstance(indicator_raw, str) and indicator_raw else "Unavailable"
+        sev = severity_raw[:4].upper() if isinstance(severity_raw, str) else "UNAV"
+        expl = rationale_raw if isinstance(rationale_raw, str) else "Rationale unavailable."
 
-        tot_raw += raw_p
-        tot_damp += damp_p
-        tot_cap_adj += cap_adj
-        tot_contrib += contrib
+        issues: list[str] = []
+        for field in ("occurrence_count", "raw_points", "dampened_points", "pillar_cap_reduction"):
+            if field not in e:
+                issues.append(f"missing {field}")
+        cnt = _safe_ledger_integer(e.get("occurrence_count"))
+        raw_p = _safe_ledger_integer(e.get("raw_points"))
+        damp_p = _safe_ledger_integer(e.get("dampened_points"))
+        cap_adj = _safe_ledger_integer(e.get("pillar_cap_reduction"), allow_negative=True)
+        if cnt is None or cnt < 1:
+            issues.append("invalid occurrence_count")
+        if raw_p is None:
+            issues.append("invalid raw_points")
+        if damp_p is None:
+            issues.append("invalid dampened_points")
+        if cap_adj is None or cap_adj > 0:
+            issues.append("invalid pillar_cap_reduction")
 
-        cap_adj_str = f"{cap_adj}" if cap_adj != 0 else "0"
+        contrib_fields = [key for key in ("score_contribution", "effective_contribution") if key in e]
+        parsed_contribs = [_safe_ledger_integer(e[key]) for key in contrib_fields]
+        if not contrib_fields:
+            issues.append("missing score contribution")
+        if any(value is None for value in parsed_contribs):
+            issues.append("invalid score contribution")
+        usable_contribs = [value for value in parsed_contribs if value is not None]
+        contrib = usable_contribs[0] if usable_contribs else None
+        if len(usable_contribs) > 1 and any(value != usable_contribs[0] for value in usable_contribs[1:]):
+            issues.append("inconsistent contribution fields")
+        if "contribution" in e:
+            contribution_alias = _safe_ledger_integer(e.get("contribution"))
+            if contribution_alias is None or (contrib is not None and contribution_alias != contrib):
+                issues.append("invalid or inconsistent contribution alias")
+        if "base_points" in e:
+            base_points = _safe_ledger_integer(e.get("base_points"))
+            if base_points is None:
+                issues.append("invalid base_points")
+            elif cnt is not None and raw_p is not None and raw_p != base_points * cnt:
+                issues.append("raw_points do not match base_points and occurrence_count")
+        if raw_p is not None and damp_p is not None and damp_p > raw_p:
+            issues.append("dampened_points exceed raw_points")
+        if damp_p is not None and contrib is not None and contrib > damp_p:
+            issues.append("score contribution exceeds dampened_points")
+        if damp_p is not None and contrib is not None and cap_adj is not None and cap_adj != contrib - damp_p:
+            issues.append("pillar_cap_reduction does not match allocation")
+
+        row_valid = not issues
+        if not row_valid:
+            ledger_verifiable = False
+            invalid_row_count += 1
+        else:
+            assert cnt is not None and raw_p is not None and damp_p is not None
+            assert cap_adj is not None and contrib is not None
+            tot_raw += raw_p
+            tot_damp += damp_p
+            tot_cap_adj += cap_adj
+            tot_contrib += contrib
+
+        displayed_count = str(cnt) if row_valid and cnt is not None else "Unavailable"
+        displayed_raw = str(raw_p) if row_valid and raw_p is not None else "Unavailable"
+        displayed_damp = str(damp_p) if row_valid and damp_p is not None else "Unavailable"
+        displayed_cap_adj = str(cap_adj) if row_valid and cap_adj is not None else "Unavailable"
+        if row_valid and contrib is not None:
+            if contrib == 0 and (raw_p == 0 or "corroborat" in expl.lower()):
+                contrib_p = Paragraph("<b>0 pts (Corroborating)</b>", styles["TableCellBold"])
+            elif contrib == 0:
+                contrib_p = Paragraph("0 pts", styles["TableCell"])
+            else:
+                contrib_p = Paragraph(f"<b>+{contrib}</b>", styles["TableCellBold"])
+        else:
+            contrib_p = Paragraph("<b>Unavailable</b>", styles["TableCellBold"])
+        if issues:
+            expl = "Evidence row unavailable for totals: " + "; ".join(issues) + ". " + expl
 
         rows.append([
             Paragraph(_safe_xml(pillar), styles["TableCellBold"]),
             Paragraph(_safe_xml(ind, max_len=30), styles["TableCell"]),
             Paragraph(_safe_xml(sev), styles["TableCell"]),
-            Paragraph(f"{cnt}", styles["TableCell"]),
-            Paragraph(f"{raw_p}", styles["TableCell"]),
-            Paragraph(f"{damp_p}", styles["TableCell"]),
-            Paragraph(cap_adj_str, styles["TableCell"]),
-            Paragraph(f"<b>+{contrib}</b>", styles["TableCellBold"]),
+            Paragraph(_safe_xml(displayed_count), styles["TableCell"]),
+            Paragraph(_safe_xml(displayed_raw), styles["TableCell"]),
+            Paragraph(_safe_xml(displayed_damp), styles["TableCell"]),
+            Paragraph(_safe_xml(displayed_cap_adj), styles["TableCell"]),
+            contrib_p,
             Paragraph(_safe_xml(expl, max_len=130), styles["TableCell"]),
         ])
 
     # Reconciliation Totals Row
-    final_score = risk_data.get("risk_score", 0)
+    final_score = _safe_composite_score(risk_data.get("risk_score"))
     meta = risk_data.get("scoring_metadata", {})
-    mit_discount = meta.get("mitigation_discount", 0)
+    if not isinstance(meta, dict):
+        meta = {}
+    mitigation = _safe_ledger_integer(meta.get("mitigation_discount"))
+    safeguard = _safe_ledger_integer(meta.get("single_signal_safeguard_reduction"))
+    floor = _safe_ledger_integer(meta.get("critical_floor_adjustment"))
+    clamp = _safe_ledger_integer(meta.get("clamp_adjustment"), allow_negative=True)
+    if clamp is not None and clamp > 0:
+        clamp = None
+    capped_pillars = _safe_ledger_integer(meta.get("capped_pillar_scores_sum"))
+    synergy = _safe_ledger_integer(meta.get("synergy_bonus"))
+    adjustments_available = all(value is not None for value in (mitigation, safeguard, floor, clamp))
+    scorer_terms_available = capped_pillars is not None and synergy is not None
+    reconciliation_verified = False
+    expected_formula: str | None = None
 
-    if tot_contrib == final_score:
-        recon_status_str = "Sum of effective contributions matches final score exactly."
-    elif mit_discount > 0:
-        recon_status_str = f"Ledger sum (+{tot_contrib}) - Mitigations ({mit_discount}) matches final score ({final_score})."
+    if not ledger_verifiable:
+        recon_status_str = "Evidence ledger unavailable; totals and reconciliation withheld (malformed or inconsistent evidence)."
+    elif final_score is None:
+        recon_status_str = "Ledger subtotal available; reconciliation unavailable (invalid composite score)."
+    elif not adjustments_available or not scorer_terms_available:
+        recon_status_str = f"Ledger subtotal (+{tot_contrib}); reconciliation unavailable (required scoring terms missing or invalid)."
     else:
-        recon_status_str = f"Ledger subtotal (+{tot_contrib}) reconciles to final score ({final_score})."
+        assert mitigation is not None and safeguard is not None and floor is not None and clamp is not None
+        assert capped_pillars is not None and synergy is not None
+        reconstructed_score = tot_contrib - mitigation - safeguard + floor + clamp
+        expected_formula = (
+            f"final_risk_score ({final_score}) = capped_pillar_scores_sum ({capped_pillars}) "
+            f"+ synergy_bonus ({synergy}) - mitigation_discount ({mitigation})"
+        )
+        if safeguard:
+            expected_formula += f" - safeguard_reduction ({safeguard})"
+        if floor:
+            expected_formula += f" + critical_floor_adjustment ({floor})"
+        if clamp:
+            expected_formula += f" + clamp_adjustment ({clamp})"
+        metadata_formula = meta.get("mathematical_reconciliation")
+        formula_matches = metadata_formula is None or metadata_formula == expected_formula
+        if tot_contrib == capped_pillars + synergy and reconstructed_score == final_score and formula_matches:
+            reconciliation_verified = True
+            recon_status_str = f"Ledger plus adjustments ({reconstructed_score}) matches final score exactly."
+        else:
+            recon_status_str = (
+                f"Ledger subtotal (+{tot_contrib}); calculated terms do not verify the supplied final score or scorer reconciliation."
+            )
+
+    if malformed_count or invalid_row_count:
+        issue_count = malformed_count + invalid_row_count
+        issue_word = "entry" if issue_count == 1 else "entries"
+        story.append(Paragraph(
+            f"<b>PARTIAL LEDGER:</b> {_safe_xml(issue_count)} malformed or invalid evidence {issue_word}; accounting totals and exact reconciliation are unavailable.",
+            styles["TableCellBold"],
+        ))
+
+    if ledger_verifiable:
+        total_raw_display, total_damp_display = str(tot_raw), str(tot_damp)
+        total_cap_display, total_contrib_display = str(tot_cap_adj), f"+{tot_contrib}"
+    else:
+        total_raw_display = total_damp_display = total_cap_display = total_contrib_display = "Unavailable"
 
     rows.append([
         Paragraph("<b>CUMULATIVE TOTALS:</b>", styles["TableCellBold"]),
         Paragraph("<b>All Indicators</b>", styles["TableCellBold"]),
         Paragraph("<b>—</b>", styles["TableCellBold"]),
         Paragraph("<b>—</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{tot_raw}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{tot_damp}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{tot_cap_adj}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>+{tot_contrib}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{recon_status_str}</b>", styles["TableCellBold"]),
+        Paragraph(f"<b>{_safe_xml(total_raw_display)}</b>", styles["TableCellBold"]),
+        Paragraph(f"<b>{_safe_xml(total_damp_display)}</b>", styles["TableCellBold"]),
+        Paragraph(f"<b>{_safe_xml(total_cap_display)}</b>", styles["TableCellBold"]),
+        Paragraph(f"<b>{_safe_xml(total_contrib_display)}</b>", styles["TableCellBold"]),
+        Paragraph(f"<b>{_safe_xml(recon_status_str)}</b>", styles["TableCellBold"]),
     ])
 
     col_widths = [75, 75, 25, 22, 28, 28, 37, 45, 205]
@@ -1357,30 +2094,30 @@ def _build_evidence_chain_table(
     story.append(ev_table)
     story.append(Spacer(1, 6))
 
-    # Mathematical Reconciliation Formula Callout
-    meta = risk_data.get("scoring_metadata", {})
-    formula_str = meta.get("mathematical_reconciliation") or (
-        f"final_risk_score ({risk_data.get('risk_score', 0)}) = "
-        f"capped_pillar_scores_sum ({meta.get('capped_pillar_scores_sum', 0)}) + "
-        f"synergy_bonus ({meta.get('synergy_bonus', 0)}) - "
-        f"mitigation_discount ({meta.get('mitigation_discount', 0)})"
-    )
-
-    pillar_raw = meta.get("pillar_raw_points_sum", meta.get("raw_signal_points_sum", 0) - meta.get("synergy_bonus", 0))
-    pillar_damp = meta.get("pillar_dampened_points_sum", meta.get("dampened_points_sum", 0) - meta.get("synergy_bonus", 0))
+    # Keep arithmetic out of the PDF unless every evidence entry is valid.
+    if not ledger_verifiable:
+        audit_text = (
+            "<b>EVIDENCE LEDGER ACCOUNTING UNAVAILABLE:</b> Evidence ledger incomplete: malformed, missing, or inconsistent evidence "
+            "prevents verified totals and reconciliation. No accounting equation is reported."
+        )
+    elif reconciliation_verified and expected_formula is not None:
+        audit_text = (
+            f"<b>MATHEMATICAL AUDIT TRAIL:</b><br/>"
+            f"<font name='Courier' size=6.5>{_safe_xml(expected_formula)}</font><br/>"
+            f"<i>Evidence Ledger Accounting: validated ledger has {tot_raw} raw points - {tot_raw - tot_damp} dampening "
+            f"- {abs(tot_cap_adj)} cap adjustment = {tot_contrib} contribution. "
+            f"This contribution plus the validated scoring adjustments reconciles to final score {final_score}.</i>"
+        )
+    else:
+        audit_text = (
+            f"<b>EVIDENCE LEDGER SUBTOTAL:</b> Validated evidence contributions total {tot_contrib}. "
+            "Exact reconciliation is unavailable because required scoring terms are missing, invalid, or inconsistent."
+        )
 
     recon_box = Table(
         [[
             Paragraph(
-                f"<b>MATHEMATICAL AUDIT TRAIL:</b><br/>"
-                f"<font name='Courier' size=6.5>{_safe_xml(formula_str)}</font><br/>"
-                f"<i>Pillar Vectors Breakdown: {pillar_raw} Raw Pts "
-                f"− {meta.get('multi_occurrence_dampening_reduction', 0)} Dampening Discount = {pillar_damp} Pre-Cap (Dampened) Pts "
-                f"− {meta.get('pillar_cap_reduction', 0)} Cap Reduction = {meta.get('capped_pillar_scores_sum', 0)} Capped Pillars | "
-                f"Synergy Bonus: +{meta.get('synergy_bonus', 0)} | Mitigations: -{meta.get('mitigation_discount', 0)} = Final Score: {risk_data.get('risk_score', 0)}</i><br/>"
-                f"<i>Evidence Ledger Accounting: {meta.get('raw_signal_points_sum', 0)} Total Raw Pts "
-                f"− {meta.get('multi_occurrence_dampening_reduction', 0)} Dampening Discount = {meta.get('dampened_points_sum', 0)} Dampened Pts "
-                f"− {meta.get('pillar_cap_reduction', 0)} Cap Reduction = +{tot_contrib} Effective Ledger Contribution</i>",
+                audit_text,
                 styles["TableCell"],
             )
         ]],
@@ -1623,10 +2360,19 @@ def generate_forensic_pdf(
     styles = _create_styles()
     story: list[Any] = []
 
-    risk_score = risk_data.get("risk_score", 0)
-    risk_level = risk_data.get("risk_level", "none")
-    verdict_title = risk_data.get("verdict_title") or f"{risk_level.title()} Risk Assessment"
-    summary_text = risk_data.get("summary") or "Comprehensive forensic assessment performed."
+    validated_risk_score = _safe_composite_score(risk_data.get("risk_score"))
+    if validated_risk_score is None:
+        risk_score: int | str = "Unavailable"
+        risk_level = "unavailable"
+        verdict_title = "Risk Score Unavailable — Invalid Numeric Value"
+    else:
+        risk_score = validated_risk_score
+        risk_level = risk_data.get("risk_level", "none")
+        verdict_title = risk_data.get("verdict_title") or f"{risk_level.title()} Risk Assessment"
+    if validated_risk_score is None:
+        summary_text = "Composite risk score is unavailable because the supplied value is invalid. No trustworthy composite verdict can be established."
+    else:
+        summary_text = risk_data.get("summary") or "Comprehensive forensic assessment performed."
 
     # Build Sections
     story.extend(_build_header_card(case_id, timestamp_iso, risk_score, risk_level, verdict_title, styles))
@@ -1635,6 +2381,7 @@ def generate_forensic_pdf(
     story.extend(_build_pillars_summary_table(risk_data, styles))
     story.extend(_build_auth_section(auth_data, styles, email_data=email_data, risk_data=risk_data))
     story.extend(_build_url_section(url_data, styles))
+    story.extend(_build_attachment_section(email_data, styles, risk_data=risk_data))
     story.extend(_build_routing_section(routing_data, styles))
     story.extend(_build_ai_section(ai_data, styles))
     story.extend(_build_evidence_chain_table(risk_data, styles))

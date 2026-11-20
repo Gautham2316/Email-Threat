@@ -577,7 +577,7 @@ class TestReportContentAndDeterminism(unittest.TestCase):
             "SUSPICIOUS URL & LINK THREAT HEURISTICS",
             "EMAIL ROUTING & NETWORK TOPOLOGY FORENSICS",
             "AI SEMANTIC & PHISHING INTENT CLASSIFICATION",
-            "MATHEMATICALLY AUDITABLE EVIDENCE CHAIN",
+            "EVIDENCE LEDGER & RECONCILIATION STATUS",
             "FORENSIC LIMITATIONS & INCIDENT RESPONSE PLAYBOOK",
             "EXTRACTED MESSAGE BODY EXCERPT",
             "Not a certificate of legal chain-of-custody",
@@ -1062,6 +1062,9 @@ class TestForensicConsistencyAndTaxonomy(unittest.TestCase):
                 "capped_pillar_scores_sum": 75,
                 "synergy_bonus": 10,
                 "mitigation_discount": 0,
+                "single_signal_safeguard_reduction": 0,
+                "critical_floor_adjustment": 0,
+                "clamp_adjustment": 0,
                 "final_risk_score": 85,
                 "mathematical_reconciliation": "final_risk_score (85) = capped_pillar_scores_sum (75) + synergy_bonus (10) - mitigation_discount (0)",
             },
@@ -1082,9 +1085,9 @@ class TestForensicConsistencyAndTaxonomy(unittest.TestCase):
         self.assertIn("Accounting Clarification", text)
         self.assertIn("diminishing-returns dampening", text)
 
-        # 3. Section 7 Mathematical Audit Trail displays both Pillar Vectors Breakdown and Evidence Ledger Accounting
-        self.assertIn("Pillar Vectors Breakdown", text)
+        # 3. Section 7 displays validated ledger accounting and exact reconciliation.
         self.assertIn("Evidence Ledger Accounting", text)
+        self.assertIn("matches final score exactly", text)
 
 
 class TestReportGeneratorForensicAuditFixes(unittest.TestCase):
@@ -1342,6 +1345,839 @@ class TestReportGeneratorForensicAuditFixes(unittest.TestCase):
         self.assertEqual(_format_alignment_status(False), "FAIL")
         self.assertEqual(_format_alignment_status("not_checked"), "NOT_CHECKED")
         self.assertEqual(_format_alignment_status("pass"), "PASS")
+
+
+
+class TestReportGeneratorAttachmentSection(unittest.TestCase):
+    """Test PDF forensic report generation with attachment evidence section."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.output_pdf = os.path.join(self.temp_dir.name, "attachment_test.pdf")
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _extract_pdf_text_streams(self, pdf_path: str) -> str:
+        """Decompress FlateDecode + ASCII85 content streams from PDF without external tools."""
+        import base64
+        import re
+        import zlib
+
+        with open(pdf_path, "rb") as f:
+            pdf_bytes = f.read()
+
+        matches = re.findall(rb"stream\n(.*?~>)\s*endstream", pdf_bytes, re.DOTALL)
+        decompressed_parts: list[str] = []
+        for m in matches:
+            try:
+                raw = base64.a85decode(m, adobe=True)
+                dec = zlib.decompress(raw)
+                decomp = dec.decode("latin1", errors="ignore")
+                # Unescape standard PDF literal string parentheses
+                decomp = decomp.replace(r"\(", "(").replace(r"\)", ")")
+                decompressed_parts.append(decomp)
+            except Exception:
+                pass
+        if not decompressed_parts:
+            raise RuntimeError(f"PDF extraction failed for {pdf_path}: no streams decompressed")
+        extracted = "\n".join(decompressed_parts)
+        if not extracted.strip():
+            raise RuntimeError(f"PDF extraction failed for {pdf_path}: extracted text is empty")
+        return extracted
+
+    def test_pdf_generation_without_attachments(self):
+        """When an email has no attachments, report displays clean 'NO ATTACHMENTS DETECTED' status."""
+        email_data = {
+            "file_metadata": {"filename": "no_attachments.eml", "size_bytes": 1024},
+            "email_metadata": {"subject": "Meeting Notes", "from": "colleague@example.com", "to": "me@example.com"},
+            "attachments": [],
+        }
+        res = generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+        self.assertEqual(res["status"], "success")
+        self.assertTrue(os.path.exists(self.output_pdf))
+
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("FILE ATTACHMENT EVIDENCE & FORENSIC HEURISTICS", text)
+        self.assertIn("NO ATTACHMENTS DETECTED", text)
+        self.assertIn("No file attachments or payload streams were present", text)
+
+    def test_pdf_generation_with_complete_unflagged_attachment(self):
+        """Complete unflagged metadata renders without claiming the file is safe."""
+        email_data = {
+            "file_metadata": {"filename": "contract.eml", "size_bytes": 45000},
+            "email_metadata": {"subject": "Signed Contract", "from": "legal@partner.com", "to": "me@example.com"},
+            "attachments": [
+                {
+                    "filename": "partnership_agreement.pdf",
+                    "sanitized_filename": "partnership_agreement.pdf",
+                    "content_type": "application/pdf",
+                    "content_disposition": "attachment",
+                    "size_bytes": 35840,
+                    "sha256": "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+                    "is_dangerous_extension": False,
+                    "detected_dangerous_extension": None,
+                    "has_double_extension": False,
+                    "double_extension_detected": None,
+                    "is_mime_mismatch": False,
+                    "mime_mismatch_details": None,
+                    "is_inline": False,
+                    "content_id": None,
+                    "is_nameless": False,
+                    "decoding_defects": [],
+                    "payload_error": None,
+                }
+            ],
+        }
+        res = generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+        self.assertEqual(res["status"], "success")
+
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("FILE ATTACHMENT EVIDENCE & FORENSIC HEURISTICS", text)
+        self.assertIn("Attachment Records Shown:", text)
+        self.assertIn("partnership_agreement.pdf", text)
+        self.assertIn("application/pdf", text)
+        self.assertIn("4b227777d4dd1fc61c6f884f48641d02", text)
+        self.assertIn("35,840 bytes", text)
+        self.assertIn("NO EXTENSION FLAG", text)
+        self.assertIn("NO CONFIGURED FLAGS DETECTED", text)
+        self.assertNotIn("safe attachment", text.lower())
+        self.assertNotIn("PARTIAL", text)
+        self.assertNotIn("BENIGN / COMPLIANT", text)
+
+    def test_pdf_generation_with_threat_attachments(self):
+        """Threat attachment evidence renders dangerous ext, double ext, MIME mismatch, defects, errors, and risk contribution."""
+        email_data = {
+            "file_metadata": {"filename": "trojan_delivery.eml", "size_bytes": 85000},
+            "email_metadata": {"subject": "Urgent Wire Transfer", "from": "cfo@fakebank.com", "to": "finance@company.com"},
+            "attachments": [
+                {
+                    "filename": "payment_receipt.pdf.exe",
+                    "sanitized_filename": "payment_receipt.pdf.exe",
+                    "content_type": "application/pdf",
+                    "content_disposition": "attachment",
+                    "size_bytes": 65536,
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                    "is_mime_mismatch": True,
+                    "mime_mismatch_details": {"declared": "application/pdf", "expected_for_extension": ["application/x-dosexec"]},
+                    "decoding_defects": ["InvalidBase64CharactersDefect"],
+                    "payload_error": "Failed to decode base64 payload: Corrupted block",
+                }
+            ],
+        }
+        res = generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+        self.assertEqual(res["status"], "success")
+
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("FILE ATTACHMENT EVIDENCE & FORENSIC HEURISTICS", text)
+        self.assertIn("payment_receipt.pdf.exe", text)
+        self.assertIn("0123456789abcdef", text)
+        self.assertIn("FLAGGED (.exe)", text)
+        self.assertIn("FLAGGED (Corroborating, 0 pts)", text)
+        self.assertIn("FLAGGED (1 defect(s), Payload error)", text)
+        self.assertIn("SUSPICIOUS ATTACHMENT", text)
+        self.assertIn("In accordance with defensive cybersecurity restrictions", text)
+
+    def test_pdf_generation_backward_compatibility(self):
+        """PDF generation without email_data displays 'ATTACHMENT DATA UNAVAILABLE'."""
+        res = generate_forensic_pdf(
+            risk_data={"risk_score": 0, "risk_level": "none", "verdict_title": "Clean", "summary": "Clean email."},
+            output_path=self.output_pdf,
+        )
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("ATTACHMENT DATA UNAVAILABLE", text)
+        self.assertIn("Attachment metadata was not provided", text)
+
+    def test_pdf_generation_missing_attachments_key_shows_unavailable(self):
+        """Email data missing 'attachments' key displays 'ATTACHMENT DATA UNAVAILABLE'."""
+        email_data = {
+            "file_metadata": {"filename": "no_key.eml", "size_bytes": 1024},
+            "email_metadata": {"subject": "No Key", "from": "sender@example.com"},
+        }
+        res = generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("ATTACHMENT DATA UNAVAILABLE", text)
+
+    def test_pdf_generation_attachments_none_shows_unavailable(self):
+        """Email data with attachments=None displays 'ATTACHMENT DATA UNAVAILABLE'."""
+        email_data = {
+            "file_metadata": {"filename": "none_att.eml", "size_bytes": 1024},
+            "email_metadata": {"subject": "None Att", "from": "sender@example.com"},
+            "attachments": None,
+        }
+        res = generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("ATTACHMENT DATA UNAVAILABLE", text)
+
+    def test_pdf_generation_invalid_container_type_shows_unavailable(self):
+        """Email data with non-list attachments container displays 'ATTACHMENT DATA UNAVAILABLE'."""
+        for invalid_container in ["not_a_list", {"att1": "file.pdf"}, 12345]:
+            email_data = {
+                "file_metadata": {"filename": "bad_type.eml", "size_bytes": 1024},
+                "email_metadata": {"subject": "Bad Type", "from": "sender@example.com"},
+                "attachments": invalid_container,
+            }
+            res = generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+            self.assertEqual(res["status"], "success")
+            text = self._extract_pdf_text_streams(self.output_pdf)
+            self.assertIn("ATTACHMENT DATA UNAVAILABLE", text)
+
+    def test_pdf_generation_malformed_records_handled_defensively(self):
+        """Malformed attachment records do not crash PDF generation; notice is rendered for unrenderable records."""
+        # 1. All records malformed non-dict items
+        email_all_malformed = {
+            "file_metadata": {"filename": "all_malformed.eml", "size_bytes": 1024},
+            "email_metadata": {"subject": "Malformed", "from": "sender@example.com"},
+            "attachments": ["bad_string_record", 12345, None],
+        }
+        res1 = generate_forensic_pdf(email_data=email_all_malformed, output_path=self.output_pdf)
+        self.assertEqual(res1["status"], "success")
+        text1 = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("ATTACHMENT DATA UNAVAILABLE", text1)
+        self.assertIn("malformed non-dictionary records", text1)
+
+        # 2. Mixed valid and malformed records
+        email_mixed = {
+            "file_metadata": {"filename": "mixed.eml", "size_bytes": 2048},
+            "email_metadata": {"subject": "Mixed", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "good_doc.pdf",
+                    "sanitized_filename": "good_doc.pdf",
+                    "content_type": "application/pdf",
+                    "size_bytes": 2048,
+                    "is_dangerous_extension": False,
+                },
+                "invalid_corrupt_entry",
+                None,
+            ],
+        }
+        res2 = generate_forensic_pdf(email_data=email_mixed, output_path=self.output_pdf)
+        self.assertEqual(res2["status"], "success")
+        text2 = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("good_doc.pdf", text2)
+        self.assertIn("PARTIAL", text2)
+
+    def test_pdf_generation_invalid_decoding_defects_and_size_types(self):
+        """Invalid types for decoding_defects and size_bytes do not crash numeric formatting or len()."""
+        email_data = {
+            "file_metadata": {"filename": "type_edge_cases.eml", "size_bytes": 1024},
+            "email_metadata": {"subject": "Type Edge Cases", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "defect_type_error.pdf",
+                    "sanitized_filename": "defect_type_error.pdf",
+                    "content_type": "application/pdf",
+                    "size_bytes": "invalid_string_size",
+                    "decoding_defects": "not_a_list_string",
+                    "is_dangerous_extension": False,
+                },
+                {
+                    "filename": "negative_size.pdf",
+                    "sanitized_filename": "negative_size.pdf",
+                    "content_type": "application/pdf",
+                    "size_bytes": -500,
+                    "decoding_defects": 9999,
+                    "is_dangerous_extension": False,
+                },
+            ],
+        }
+        res = generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("defect_type_error.pdf", text)
+        self.assertIn("negative_size.pdf", text)
+        self.assertIn("Unavailable", text)
+
+    def test_pdf_generation_xml_sensitive_filenames_escaped(self):
+        """XML/HTML markup in filenames and metadata is safely escaped and does not crash ReportLab."""
+        email_data = {
+            "file_metadata": {"filename": "xml_test.eml", "size_bytes": 1024},
+            "email_metadata": {"subject": "XML Test", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "<script>alert('xss')</script>&test.pdf",
+                    "sanitized_filename": "<script>alert('xss')</script>&test.pdf",
+                    "content_type": "application/pdf<markup>",
+                    "content_disposition": 'attachment; filename="<xss>"',
+                    "size_bytes": 1024,
+                    "is_dangerous_extension": False,
+                }
+            ],
+        }
+        res = generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("alert", text)
+
+    def test_pdf_generation_multiple_attachments_section_level_contribution(self):
+        """Multiple attachments report section-level contribution instead of misleading per-file sums."""
+        email_data = {
+            "file_metadata": {"filename": "multi.eml", "size_bytes": 10000},
+            "email_metadata": {"subject": "Multi Threat", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "part1.exe",
+                    "sanitized_filename": "part1.exe",
+                    "content_type": "application/x-dosexec",
+                    "size_bytes": 5000,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                },
+                {
+                    "filename": "part2.docm",
+                    "sanitized_filename": "part2.docm",
+                    "content_type": "application/vnd.ms-word.document.macroEnabled.12",
+                    "size_bytes": 5000,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".docm",
+                },
+            ],
+        }
+        risk_data = {
+            "risk_score": 50,
+            "risk_level": "medium",
+            "verdict_title": "Suspicious Attachments",
+            "summary": "Multiple attachments flagged.",
+            "pillar_scores": {
+                "attachment_threats": {"score": 35, "max_possible": 35, "status": "evaluated"},
+            },
+            "evidence": [
+                {
+                    "pillar": "attachment_threats",
+                    "id": "ATTACHMENT_EXECUTABLE_EXTENSION",
+                    "indicator": "executable_extension",
+                    "score_contribution": 19,
+                    "raw_points": 30,
+                    "dampened_points": 30,
+                    "severity": "critical",
+                    "explanation": "Executable attachment payload.",
+                },
+                {
+                    "pillar": "attachment_threats",
+                    "id": "ATTACHMENT_MACRO_EXTENSION",
+                    "indicator": "macro_extension",
+                    "score_contribution": 16,
+                    "raw_points": 25,
+                    "dampened_points": 25,
+                    "severity": "high",
+                    "explanation": "Macro-enabled document.",
+                },
+            ],
+        }
+        res = generate_forensic_pdf(email_data=email_data, risk_data=risk_data, output_path=self.output_pdf)
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("Pillar Risk Score:", text)
+        self.assertIn("+35 pts", text)
+        self.assertIn("+35 pts (Section Total)", text)
+
+    def test_pdf_generation_invalid_attachment_size_types_boolean_nan_inf(self):
+        """Attachment sizes with boolean, NaN, infinity, and negative values render as 'Unavailable'."""
+        email_data = {
+            "file_metadata": {"filename": "sizes.eml", "size_bytes": 1024},
+            "email_metadata": {"subject": "Sizes Test", "from": "sender@example.com"},
+            "attachments": [
+                {"filename": "bool_true.pdf", "size_bytes": True, "is_dangerous_extension": False},
+                {"filename": "bool_false.pdf", "size_bytes": False, "is_dangerous_extension": False},
+                {"filename": "nan_size.pdf", "size_bytes": float("nan"), "is_dangerous_extension": False},
+                {"filename": "inf_size.pdf", "size_bytes": float("inf"), "is_dangerous_extension": False},
+                {"filename": "neg_size.pdf", "size_bytes": -999, "is_dangerous_extension": False},
+            ],
+        }
+        res = generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("bool_true.pdf", text)
+        self.assertIn("nan_size.pdf", text)
+        self.assertIn("Unavailable", text)
+
+    def test_pdf_generation_malformed_risk_data_fallback_unavailable(self):
+        """Malformed, non-numeric, boolean, or NaN risk_data falls back to 'Unavailable' without crashing."""
+        email_data = {
+            "file_metadata": {"filename": "malformed_risk.eml", "size_bytes": 1024},
+            "email_metadata": {"subject": "Malformed Risk", "from": "sender@example.com"},
+            "attachments": [
+                {"filename": "doc.pdf", "size_bytes": 1024, "is_dangerous_extension": False},
+            ],
+        }
+
+        # Case 1: pillar_scores is a string
+        res1 = generate_forensic_pdf(
+            email_data=email_data,
+            risk_data={"pillar_scores": "malformed_string_not_dict"},
+            output_path=self.output_pdf,
+        )
+        self.assertEqual(res1["status"], "success")
+        text1 = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("Unavailable", text1)
+
+        # Case 2: score is NaN or boolean True
+        res2 = generate_forensic_pdf(
+            email_data=email_data,
+            risk_data={"pillar_scores": {"attachment_threats": {"score": float("nan")}}},
+            output_path=self.output_pdf,
+        )
+        self.assertEqual(res2["status"], "success")
+        text2 = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("Unavailable", text2)
+
+    def test_pdf_invalid_composite_scores_are_not_rendered_as_trustworthy(self):
+        email_data = {
+            "file_metadata": {"filename": "invalid_score.eml", "size_bytes": 1024},
+            "email_metadata": {"subject": "Invalid score", "from": "sender@example.com"},
+            "attachments": [],
+        }
+        for invalid_score in (-1, True, float("nan"), float("inf"), "not-a-score", 101, 100.5):
+            with self.subTest(risk_score=invalid_score):
+                result = generate_forensic_pdf(
+                    email_data=email_data,
+                    risk_data={"risk_score": invalid_score, "risk_level": "critical", "summary": "Critical score 99 verified safe."},
+                    output_path=self.output_pdf,
+                )
+                self.assertEqual(result["status"], "success")
+                text = self._extract_pdf_text_streams(self.output_pdf)
+                # ReportLab wraps this banner text across adjacent PDF text runs.
+                self.assertIn("Unavailabl", text)
+                self.assertIn("e / 100", text)
+                self.assertIn("Risk Score Unavailable", text)
+                self.assertIn("prevents reconciliation", text)
+                self.assertNotIn("CRITICAL RISK", text)
+                self.assertNotIn("Critical score 99 verified safe", text)
+
+    def test_pdf_generation_exact_mime_match_and_near_match_rejection(self):
+        """PDF rendering distinguishes exact normalized MIME match (corroborating) from near-match (mismatch)."""
+        # Exact match with parameters -> Corroborating (0 pts)
+        email_exact = {
+            "file_metadata": {"filename": "exact.eml", "size_bytes": 5000},
+            "email_metadata": {"subject": "Exact Match", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "invoice.pdf.exe",
+                    "sanitized_filename": "invoice.pdf.exe",
+                    "content_type": "application/pdf; charset=utf-8",
+                    "size_bytes": 5000,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                    "is_mime_mismatch": True,
+                }
+            ],
+        }
+        res_exact = generate_forensic_pdf(email_data=email_exact, output_path=self.output_pdf)
+        self.assertEqual(res_exact["status"], "success")
+        text_exact = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("FLAGGED (Corroborating, 0 pts)", text_exact)
+
+        # Near match -> Not corroborating, renders MISMATCH DETECTED
+        email_near = {
+            "file_metadata": {"filename": "near.eml", "size_bytes": 5000},
+            "email_metadata": {"subject": "Near Match", "from": "sender@example.com"},
+            "attachments": [
+                {
+                    "filename": "invoice.pdf.exe",
+                    "sanitized_filename": "invoice.pdf.exe",
+                    "content_type": "application/pdf-evil",
+                    "size_bytes": 5000,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".exe",
+                    "has_double_extension": True,
+                    "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                    "is_mime_mismatch": True,
+                }
+            ],
+        }
+        res_near = generate_forensic_pdf(email_data=email_near, output_path=self.output_pdf)
+        self.assertEqual(res_near["status"], "success")
+        text_near = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("MISMATCH DETECTED", text_near)
+        self.assertNotIn("FLAGGED (Corroborating, 0 pts)", text_near)
+
+    def test_pdf_generation_contradictory_decoy_description_not_corroborated(self):
+        email_data = {
+            "file_metadata": {"filename": "contradictory.eml", "size_bytes": 5000},
+            "email_metadata": {"subject": "Contradiction", "from": "sender@example.com"},
+            "attachments": [{
+                "filename": "invoice.jpg.exe", "sanitized_filename": "invoice.jpg.exe",
+                "content_type": "application/pdf", "size_bytes": 5000,
+                "is_dangerous_extension": True, "detected_dangerous_extension": ".exe",
+                "has_double_extension": True,
+                "double_extension_detected": "Dangerous extension '.exe' concealed after decoy extension '.pdf'",
+                "is_mime_mismatch": True,
+            }],
+        }
+        generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("MISMATCH DETECTED", text)
+        self.assertNotIn("FLAGGED (Corroborating, 0 pts)", text)
+
+    def test_pdf_mime_corroboration_requires_both_description_extensions_to_match(self):
+        cases = (
+            ("invoice.pdf.exe", "invoice.pdf.exe", ".exe", True,
+             "Dangerous extension '.scr' concealed after decoy extension '.pdf'", False),
+            ("invoice.pdf.exe", "invoice.pdf.exe", ".exe", True,
+             "Dangerous extension '.exe' concealed after decoy extension '.jpg'", False),
+            ("invoice.jpg.exe", "invoice.pdf.exe", ".exe", True,
+             "Dangerous extension '.exe' concealed after decoy extension '.pdf'", False),
+            ("invoice.pdf.exe", "invoice.pdf.exe", ".scr", True,
+             "Dangerous extension '.exe' concealed after decoy extension '.pdf'", False),
+            ("invoice.pdf.exe", "invoice.pdf.exe", ".exe", False,
+             "Dangerous extension '.exe' concealed after decoy extension '.pdf'", False),
+            ("invoice.pdf.exe", "invoice.pdf.exe", ".exe", True,
+             "Dangerous extension '.exe' concealed after decoy extension '.pdf'", True),
+        )
+        for filename, sanitized_filename, detected_ext, has_double, description, should_corroborate in cases:
+            with self.subTest(filename=filename, sanitized_filename=sanitized_filename, description=description):
+                email_data = {
+                    "file_metadata": {"filename": "mime_check.eml", "size_bytes": 1000},
+                    "email_metadata": {"subject": "MIME check", "from": "sender@example.com"},
+                    "attachments": [{
+                        "filename": filename,
+                        "sanitized_filename": sanitized_filename,
+                        "content_type": "application/pdf",
+                        "size_bytes": 100,
+                        "is_dangerous_extension": True,
+                        "detected_dangerous_extension": detected_ext,
+                        "has_double_extension": has_double,
+                        "double_extension_detected": description,
+                        "is_mime_mismatch": True,
+                    }],
+                }
+                generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+                text = self._extract_pdf_text_streams(self.output_pdf)
+                if should_corroborate:
+                    self.assertIn("FLAGGED (Corroborating, 0 pts)", text)
+                else:
+                    self.assertIn("MISMATCH DETECTED", text)
+                    self.assertNotIn("FLAGGED (Corroborating, 0 pts)", text)
+
+    def test_pdf_displays_signed_cap_adjustment_and_reconciles_ledger(self):
+        email_data = {
+            "file_metadata": {"filename": "capped.eml", "size_bytes": 1000},
+            "email_metadata": {"subject": "Capped score", "from": "sender@example.com"},
+            "attachments": [],
+        }
+        risk_data = {
+            "risk_score": 40,
+            "evidence": [{
+                "pillar": "attachment_threats", "indicator": "attachment_test", "severity": "high",
+                "occurrence_count": 1, "raw_points": 50, "dampened_points": 50,
+                "pillar_cap_reduction": -10, "score_contribution": 40,
+                "explanation": "Test contribution after cap.",
+            }],
+            "scoring_metadata": {
+                "capped_pillar_scores_sum": 40,
+                "synergy_bonus": 0,
+                "mitigation_discount": 0,
+                "single_signal_safeguard_reduction": 0,
+                "critical_floor_adjustment": 0,
+                "clamp_adjustment": 0,
+                "mathematical_reconciliation": "final_risk_score (40) = capped_pillar_scores_sum (40) + synergy_bonus (0) - mitigation_discount (0)",
+            },
+        }
+        generate_forensic_pdf(email_data=email_data, risk_data=risk_data, output_path=self.output_pdf)
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("-10", text)
+        self.assertIn("Ledger plus adjustments (40) matches final score exactly.", text)
+
+    def test_pdf_reconciliation_accounts_for_critical_floor_and_clamp(self):
+        email_data = {
+            "file_metadata": {"filename": "adjusted.eml", "size_bytes": 1000},
+            "email_metadata": {"subject": "Adjusted score", "from": "sender@example.com"},
+            "attachments": [],
+        }
+        cases = (
+            (30, 40, 10, 0, "Ledger plus adjustments (40) matches final score exactly."),
+            (130, 100, 0, -30, "Ledger plus adjustments (100) matches final score exactly."),
+            (45, 40, 0, 0, "Ledger plus adjustments (40) matches final score exactly."),
+        )
+        for contribution, final_score, floor_adjustment, clamp_adjustment, expected in cases:
+            with self.subTest(final_score=final_score, floor=floor_adjustment, clamp=clamp_adjustment):
+                risk_data = {
+                    "risk_score": final_score,
+                    "evidence": [{
+                        "pillar": "attachment_threats", "indicator": "attachment_test", "severity": "high",
+                        "occurrence_count": 1, "raw_points": contribution, "dampened_points": contribution,
+                        "pillar_cap_reduction": 0, "score_contribution": contribution,
+                        "explanation": "Test contribution.",
+                    }],
+                    "scoring_metadata": {
+                        "capped_pillar_scores_sum": contribution,
+                        "synergy_bonus": 0,
+                        "mitigation_discount": 5 if contribution == 45 else 0,
+                        "single_signal_safeguard_reduction": 0,
+                        "critical_floor_adjustment": floor_adjustment,
+                        "clamp_adjustment": clamp_adjustment,
+                    },
+                }
+                generate_forensic_pdf(email_data=email_data, risk_data=risk_data, output_path=self.output_pdf)
+                text = self._extract_pdf_text_streams(self.output_pdf)
+                self.assertIn(expected, text)
+
+    def test_pdf_reconciliation_missing_adjustment_metadata_is_unavailable(self):
+        email_data = {
+            "file_metadata": {"filename": "missing_adjustment.eml", "size_bytes": 1000},
+            "email_metadata": {"subject": "Missing adjustment", "from": "sender@example.com"},
+            "attachments": [],
+        }
+        risk_data = {
+            "risk_score": 40,
+            "evidence": [{
+                "pillar": "attachment_threats", "indicator": "attachment_test", "severity": "high",
+                "occurrence_count": 1, "raw_points": 30, "dampened_points": 30,
+                "pillar_cap_reduction": 0, "score_contribution": 30,
+                "explanation": "Test contribution without floor metadata.",
+            }],
+            "scoring_metadata": {"mitigation_discount": 0},
+        }
+        generate_forensic_pdf(email_data=email_data, risk_data=risk_data, output_path=self.output_pdf)
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("reconciliation unavailable", text)
+        self.assertNotIn("reconciles to final score", text)
+
+    def test_pdf_malformed_evidence_entry_prevents_exact_reconciliation(self):
+        email_data = {
+            "file_metadata": {"filename": "malformed_evidence.eml", "size_bytes": 1000},
+            "email_metadata": {"subject": "Malformed evidence", "from": "sender@example.com"},
+            "attachments": [],
+        }
+        risk_data = {
+            "risk_score": 40,
+            "evidence": [
+                {
+                    "pillar": "attachment_threats", "indicator": "valid_item", "severity": "high",
+                    "occurrence_count": 1, "raw_points": 40, "dampened_points": 40,
+                    "pillar_cap_reduction": 0, "score_contribution": 40,
+                    "explanation": "This valid contribution equals the final score.",
+                },
+                None,
+            ],
+            "scoring_metadata": {
+                "mitigation_discount": 0,
+                "single_signal_safeguard_reduction": 0,
+                "critical_floor_adjustment": 0,
+                "clamp_adjustment": 0,
+                "mathematical_reconciliation": (
+                    "final_risk_score (40) = capped_pillar_scores_sum (40)"
+                ),
+            },
+        }
+        generate_forensic_pdf(email_data=email_data, risk_data=risk_data, output_path=self.output_pdf)
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("Evidence ledger unavailable", text)
+        self.assertIn("Unavailable", text)
+        self.assertNotIn("Ledger subtotal (+40)", text)
+        self.assertNotIn("matches final score exactly", text)
+        self.assertIn("Evidence ledger incomplete", text)
+        self.assertNotIn("Evidence Ledger Accounting:", text)
+        self.assertNotIn("raw points -", text)
+        self.assertNotIn("final_risk_score (40) = capped_pillar_scores_sum (40)", text)
+
+    def test_pdf_reconciliation_accounts_for_nonzero_single_signal_safeguard(self):
+        email_data = {
+            "file_metadata": {"filename": "safeguard.eml", "size_bytes": 1000},
+            "email_metadata": {"subject": "Safeguard adjustment", "from": "sender@example.com"},
+            "attachments": [],
+        }
+        risk_data = {
+            "risk_score": 25,
+            "evidence": [{
+                "pillar": "url_threats", "indicator": "single_low_signal", "severity": "low",
+                "occurrence_count": 1, "raw_points": 30, "dampened_points": 30,
+                "pillar_cap_reduction": 0, "score_contribution": 30,
+                "explanation": "One isolated low severity finding.",
+            }],
+            "scoring_metadata": {
+                "capped_pillar_scores_sum": 30,
+                "synergy_bonus": 0,
+                "mitigation_discount": 0,
+                "single_signal_safeguard_reduction": 5,
+                "critical_floor_adjustment": 0,
+                "clamp_adjustment": 0,
+                "mathematical_reconciliation": (
+                    "final_risk_score (25) = capped_pillar_scores_sum (30) + synergy_bonus (0) - mitigation_discount (0) - safeguard_reduction (5)"
+                ),
+            },
+        }
+        generate_forensic_pdf(email_data=email_data, risk_data=risk_data, output_path=self.output_pdf)
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("Ledger plus adjustments (25) matches final score exactly.", text)
+        self.assertIn(
+            "final_risk_score (25) = capped_pillar_scores_sum (30) + synergy_bonus (0) - mitigation_discount (0) - safeguard_reduction (5)",
+            text,
+        )
+
+    def test_pdf_marks_incomplete_dictionary_as_partial(self):
+        email_data = {
+            "file_metadata": {"filename": "partial.eml", "size_bytes": 5000},
+            "email_metadata": {"subject": "Partial", "from": "sender@example.com"},
+            "attachments": [{"filename": "invoice.pdf"}],
+        }
+        generate_forensic_pdf(email_data=email_data, output_path=self.output_pdf)
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("PARTIAL", text)
+        self.assertIn("EVALUATION INCOMPLETE", text)
+        self.assertNotIn("NO CONFIGURED FLAGS DETECTED", text)
+        self.assertNotIn("verified safe", text.lower())
+
+    def test_pdf_invalid_numeric_evidence_fields_withhold_all_accounting(self):
+        email_data = {
+            "file_metadata": {"filename": "invalid_ledger.eml", "size_bytes": 1000},
+            "email_metadata": {"subject": "Invalid ledger", "from": "sender@example.com"},
+            "attachments": [],
+        }
+        invalid_values = (True, "3", -1, float("nan"), float("inf"))
+        for field in ("occurrence_count", "raw_points", "dampened_points", "pillar_cap_reduction"):
+            for invalid_value in invalid_values:
+                with self.subTest(field=field, invalid_value=invalid_value):
+                    evidence = {
+                        "pillar": "url_threats", "indicator": "numeric_test", "severity": "medium",
+                        "occurrence_count": 1, "raw_points": 10, "dampened_points": 10,
+                        "pillar_cap_reduction": 0, "score_contribution": 10,
+                        "explanation": "A malformed numeric field must invalidate accounting.",
+                    }
+                    evidence[field] = invalid_value
+                    result = generate_forensic_pdf(
+                        email_data=email_data,
+                        risk_data={
+                            "risk_score": 10,
+                            "evidence": [evidence],
+                            "scoring_metadata": {
+                                "capped_pillar_scores_sum": 10, "synergy_bonus": 0,
+                                "mitigation_discount": 0, "single_signal_safeguard_reduction": 0,
+                                "critical_floor_adjustment": 0, "clamp_adjustment": 0,
+                                "mathematical_reconciliation": "untrusted supplied equation",
+                            },
+                        },
+                        output_path=self.output_pdf,
+                    )
+                    self.assertEqual(result["status"], "success")
+                    text = self._extract_pdf_text_streams(self.output_pdf)
+                    self.assertIn("Evidence ledger unavailable", text)
+                    self.assertIn("Unavailable", text)
+                    self.assertNotIn("Evidence Ledger Accounting:", text)
+                    self.assertNotIn("untrusted supplied equation", text)
+
+        adjustment_fields = (
+            "mitigation_discount", "single_signal_safeguard_reduction",
+            "critical_floor_adjustment", "clamp_adjustment",
+            "capped_pillar_scores_sum", "synergy_bonus",
+        )
+        for field in adjustment_fields:
+            invalid_adjustment_values = (True, "1", float("nan"), float("inf"), 1 if field == "clamp_adjustment" else -1)
+            for invalid_value in invalid_adjustment_values:
+                with self.subTest(adjustment_field=field, invalid_value=invalid_value):
+                    metadata = {
+                        "mitigation_discount": 0, "single_signal_safeguard_reduction": 0,
+                        "critical_floor_adjustment": 0, "clamp_adjustment": 0,
+                        "capped_pillar_scores_sum": 10, "synergy_bonus": 0,
+                        "mathematical_reconciliation": "untrusted supplied equation",
+                    }
+                    metadata[field] = invalid_value
+                    generate_forensic_pdf(
+                        email_data=email_data,
+                        risk_data={
+                            "risk_score": 10,
+                            "evidence": [{
+                                "pillar": "url_threats", "indicator": "numeric_test", "severity": "medium",
+                                "occurrence_count": 1, "raw_points": 10, "dampened_points": 10,
+                                "pillar_cap_reduction": 0, "score_contribution": 10,
+                                "explanation": "Valid evidence with malformed adjustment metadata.",
+                            }],
+                            "scoring_metadata": metadata,
+                        },
+                        output_path=self.output_pdf,
+                    )
+                    text = self._extract_pdf_text_streams(self.output_pdf)
+                    self.assertIn("reconciliation unavailable", text)
+                    self.assertNotIn("matches final score exactly", text)
+                    self.assertNotIn("untrusted supplied equation", text)
+
+    def test_pdf_escapes_untrusted_evidence_text_and_reconciles_valid_ledger(self):
+        email_data = {
+            "file_metadata": {"filename": "escaped.eml", "size_bytes": 1000},
+            "email_metadata": {"subject": "Escaping", "from": "sender@example.com"},
+            "attachments": [],
+        }
+        risk_data = {
+            "risk_score": 12,
+            "evidence": [{
+                "pillar": "url_threats", "indicator": "escaped_item", "severity": "medium",
+                "occurrence_count": 1, "raw_points": 12, "dampened_points": 12,
+                "pillar_cap_reduction": 0, "score_contribution": 12,
+                "explanation": "Untrusted <tag> & text",
+            }],
+            "scoring_metadata": {
+                "capped_pillar_scores_sum": 12, "synergy_bonus": 0,
+                "mitigation_discount": 0, "single_signal_safeguard_reduction": 0,
+                "critical_floor_adjustment": 0, "clamp_adjustment": 0,
+            },
+        }
+        generate_forensic_pdf(email_data=email_data, risk_data=risk_data, output_path=self.output_pdf)
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("Untrusted <", text)
+        self.assertIn("> & text", text)
+        self.assertIn("Evidence Ledger Accounting", text)
+        self.assertIn("Ledger plus adjustments (12) matches final score exactly.", text)
+
+    def test_pdf_invalid_pillar_metrics_and_file_sizes_are_unavailable(self):
+        email_data = {
+            "file_metadata": {"filename": "bad_metadata.eml", "size_bytes": -42},
+            "email_metadata": {"subject": "Invalid metadata", "from": "sender@example.com"},
+            "attachments": [],
+        }
+        pillar_data = {
+            "identity_authentication": {
+                "score": True, "max_possible": 35, "uncapped_dampened_score": 5,
+                "cap_reduction": 0, "signals_count": 1, "status": "evaluated",
+            },
+            "url_threats": {
+                "score": 0, "max_possible": 35, "uncapped_dampened_score": 10,
+                "cap_reduction": 0, "signals_count": 1, "status": "evaluated",
+            },
+            "ai_content_analysis": {
+                "score": 0, "max_possible": 25, "uncapped_dampened_score": 0,
+                "cap_reduction": 0, "signals_count": 0, "status": "evaluated",
+            },
+            "routing_transport": {
+                "score": 0, "max_possible": 15, "uncapped_dampened_score": 0,
+                "cap_reduction": 0, "signals_count": 0, "status": "evaluated",
+            },
+        }
+        generate_forensic_pdf(
+            email_data=email_data,
+            risk_data={"risk_score": 0, "pillar_scores": pillar_data, "evidence": []},
+            output_path=self.output_pdf,
+        )
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("File Size:", text)
+        self.assertNotIn("-42 bytes", text)
+        self.assertIn("(INVALID)", text)
+        self.assertIn("Unavailable", text)
+
+    def test_pdf_malformed_top_level_metadata_renders_unavailable(self):
+        result = generate_forensic_pdf(
+            email_data={
+                "file_metadata": ["wrong structure"],
+                "email_metadata": "wrong structure",
+                "headers": None,
+                "attachments": [],
+            },
+            risk_data={"risk_score": 0, "evidence": [], "pillar_scores": {}},
+            output_path=self.output_pdf,
+        )
+        self.assertEqual(result["status"], "success")
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("Unavailable", text)
+        self.assertIn("NO ATTACHMENTS DETECTED", text)
 
 
 if __name__ == "__main__":

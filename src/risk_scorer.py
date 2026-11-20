@@ -44,6 +44,9 @@ VERSION: 1.0.0
 from __future__ import annotations
 
 import json
+import mimetypes
+import os
+import re
 from typing import Any, Optional
 
 SCORING_VERSION: str = "1.0.0"
@@ -76,16 +79,18 @@ RISK_LEVEL_THRESHOLDS: dict[str, tuple[int, int]] = {
 # ---------------------------------------------------------------------------
 # Maximum Weight Allocations Per Pillar
 # ---------------------------------------------------------------------------
-PILLAR_WEIGHT_AUTH: int = 35    # Identity & Authentication
-PILLAR_WEIGHT_URL: int = 35     # URL & Link Threats
-PILLAR_WEIGHT_AI: int = 25      # AI Text & Phishing Intent
-PILLAR_WEIGHT_ROUTING: int = 15 # Routing & Transport
+PILLAR_WEIGHT_AUTH: int = 35       # Identity & Authentication
+PILLAR_WEIGHT_URL: int = 35        # URL & Link Threats
+PILLAR_WEIGHT_AI: int = 25         # AI Text & Phishing Intent
+PILLAR_WEIGHT_ROUTING: int = 15    # Routing & Transport
+PILLAR_WEIGHT_ATTACHMENT: int = 35 # Attachment Threats & Payloads
 
 PILLAR_BUDGETS: dict[str, int] = {
     "identity_auth": PILLAR_WEIGHT_AUTH,
     "url_threats": PILLAR_WEIGHT_URL,
     "ai_content": PILLAR_WEIGHT_AI,
     "routing_transport": PILLAR_WEIGHT_ROUTING,
+    "attachment_threats": PILLAR_WEIGHT_ATTACHMENT,
 }
 
 DIMINISHING_RETURNS_SCALE: tuple[float, ...] = (1.0, 1.3, 1.5)
@@ -99,6 +104,187 @@ KNOWN_BRANDS: tuple[str, ...] = (
     "whatsapp", "chase", "bank of america", "wells fargo", "citibank",
     "dhl", "fedex", "usps", "adobe", "dropbox", "docusign", "sbi", "hdfc",
 )
+
+# ---------------------------------------------------------------------------
+# Attachment Extension Classification Sets (Approved V5 Design)
+# ---------------------------------------------------------------------------
+
+# 1. Broad Dangerous Extension Detection
+EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset({
+    # Native PE Binaries & Installers
+    ".exe", ".scr", ".cpl", ".pif", ".com", ".msi", ".msp", ".dll",
+    # Script Hosts & Living-off-the-Land (LotL) Interpreters
+    ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta",
+    # Disk Images & Virtual Containers
+    ".iso", ".img", ".vhd", ".vhdx",
+    # Shell Shortcuts & Cross-Platform Executable Packages
+    ".lnk", ".jar", ".apk",
+})
+
+MACRO_EXTENSIONS: frozenset[str] = frozenset({
+    ".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm",
+})
+
+RESTRICTED_EXTENSIONS: frozenset[str] = frozenset({
+    ".reg", ".sh", ".bash", ".py", ".rb", ".psm1",
+})
+
+# 2. Strict Allowlist for 40-Point Critical Payload Risk Floor Eligibility
+# RESTRICTED EXCLUSIVELY to direct double-click execution binaries and native shell scripts
+CRITICAL_FLOOR_EXTENSIONS: frozenset[str] = frozenset({
+    # Direct Native Windows Executables
+    ".exe", ".scr", ".cpl", ".pif", ".com",
+    # Native Installers
+    ".msi", ".msp",
+    # Direct Execution Shell & Script Hosts
+    ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta",
+    # Direct Windows Shortcuts (Weaponized Shell Links)
+    ".lnk",
+})
+
+# 3. Known Decoy Extensions and Genuine MIME Corroboration Mappings
+DECOY_EXTENSIONS: frozenset[str] = frozenset({
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".txt", ".rtf", ".csv", ".jpg", ".jpeg", ".png", ".gif",
+    ".mp3", ".mp4", ".zip", ".rar", ".7z",
+})
+
+DECOY_MIME_MAP: dict[str, frozenset[str]] = {
+    ".pdf": frozenset({"application/pdf", "application/x-pdf"}),
+    ".doc": frozenset({"application/msword", "application/doc", "application/vnd.msword"}),
+    ".docx": frozenset({
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/msword",
+        "application/vnd.ms-word.document.12",
+    }),
+    ".xls": frozenset({"application/vnd.ms-excel", "application/msexcel", "application/excel"}),
+    ".xlsx": frozenset({
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-excel",
+    }),
+    ".ppt": frozenset({"application/vnd.ms-powerpoint", "application/mspowerpoint", "application/powerpoint"}),
+    ".pptx": frozenset({
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.ms-powerpoint",
+    }),
+    ".txt": frozenset({"text/plain"}),
+    ".rtf": frozenset({"application/rtf", "text/rtf", "application/x-rtf", "text/richtext"}),
+    ".csv": frozenset({"text/csv", "application/csv", "text/plain", "application/vnd.ms-excel"}),
+    ".jpg": frozenset({"image/jpeg", "image/jpg", "image/pjpeg"}),
+    ".jpeg": frozenset({"image/jpeg", "image/jpg", "image/pjpeg"}),
+    ".png": frozenset({"image/png", "image/x-png"}),
+    ".gif": frozenset({"image/gif"}),
+    ".mp3": frozenset({"audio/mpeg", "audio/mp3", "audio/x-mpeg"}),
+    ".mp4": frozenset({"video/mp4", "application/mp4"}),
+    ".zip": frozenset({"application/zip", "application/x-zip-compressed", "application/x-zip"}),
+    ".rar": frozenset({"application/vnd.rar", "application/x-rar-compressed", "application/x-rar"}),
+    ".7z": frozenset({"application/x-7z-compressed"}),
+}
+
+
+def _extract_double_extension_parts(att: dict[str, Any]) -> tuple[str, str] | None:
+    """Return Phase 1's outer/decoy extensions only when all filename metadata agrees."""
+    description = att.get("double_extension_detected")
+    if not isinstance(description, str):
+        return None
+    match = re.fullmatch(
+        r"\s*Dangerous extension ['\"](\.[a-zA-Z0-9]+)['\"] concealed after decoy extension ['\"](\.[a-zA-Z0-9]+)['\"]\s*",
+        description,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    described_outer, described_decoy = (part.lower() for part in match.groups())
+    if described_decoy not in DECOY_EXTENSIONS:
+        return None
+
+    if att.get("is_dangerous_extension") is not True or att.get("has_double_extension") is not True:
+        return None
+    detected_outer = att.get("detected_dangerous_extension")
+    if not isinstance(detected_outer, str) or detected_outer.lower() != described_outer:
+        return None
+
+    names = [att.get("sanitized_filename")]
+    original_name = att.get("filename")
+    if original_name is not None:
+        if not isinstance(original_name, str):
+            return None
+        names.append(original_name)
+
+    filename_sequences: list[tuple[str, ...]] = []
+    for name in names:
+        if not isinstance(name, str) or not name:
+            return None
+        basename = os.path.basename(name.replace("\\", "/"))
+        tokens = [token.strip().lower() for token in basename.split(".") if token.strip()]
+        if len(tokens) < 3:
+            return None
+        sequence = tuple(f".{token}" for token in tokens[1:])
+        filename_sequences.append(sequence)
+        outer_ext = f".{tokens[-1]}"
+        decoy_candidates = [f".{token}" for token in tokens[1:-1] if f".{token}" in DECOY_EXTENSIONS]
+        if outer_ext != described_outer or not decoy_candidates or decoy_candidates[0] != described_decoy:
+            return None
+
+    if any(sequence != filename_sequences[0] for sequence in filename_sequences[1:]):
+        return None
+    return described_outer, described_decoy
+
+
+def _mime_corroborates_decoy(content_type: str | None, decoy_ext: str | None) -> bool:
+    """Check if declared Content-Type genuinely and exactly matches the deceptive decoy extension.
+
+    Normalizes declared MIME type by removing parameters (e.g. '; charset=utf-8') and trimming whitespace.
+    Requires exact membership in DECOY_MIME_MAP without permissive startswith() or OS-dependent guessing.
+    """
+    if not content_type or not decoy_ext:
+        return False
+    # Normalize declared MIME type
+    ctype = str(content_type).lower().split(";")[0].strip()
+    decoy = str(decoy_ext).lower().strip()
+
+    known = DECOY_MIME_MAP.get(decoy)
+    if known is not None and ctype in known:
+        return True
+
+    return False
+
+
+_ATTACHMENT_FIELD_TYPES: dict[str, tuple[type, ...]] = {
+    "filename": (str, type(None)),
+    "sanitized_filename": (str,),
+    "content_type": (str,),
+    "content_disposition": (str, type(None)),
+    "size_bytes": (int,),
+    "sha256": (str, type(None)),
+    "is_dangerous_extension": (bool,),
+    "detected_dangerous_extension": (str, type(None)),
+    "has_double_extension": (bool,),
+    "double_extension_detected": (str, type(None)),
+    "is_mime_mismatch": (bool,),
+    "mime_mismatch_details": (str, type(None)),
+    "is_inline": (bool,),
+    "content_id": (str, type(None)),
+    "is_nameless": (bool,),
+    "payload_error": (str, type(None)),
+    "decoding_defects": (list,),
+}
+
+
+def _attachment_record_issues(record: dict[str, Any]) -> list[str]:
+    """Validate the Phase 1 attachment record shape while allowing documented None values."""
+    issues: list[str] = []
+    for field, accepted_types in _ATTACHMENT_FIELD_TYPES.items():
+        if field not in record:
+            issues.append(f"missing field '{field}'")
+            continue
+        value = record[field]
+        if not isinstance(value, accepted_types) or (field == "size_bytes" and (isinstance(value, bool) or value < 0)):
+            issues.append(f"invalid field '{field}'")
+    if "decoding_defects" in record and isinstance(record["decoding_defects"], list):
+        if any(not isinstance(defect, str) for defect in record["decoding_defects"]):
+            issues.append("invalid field 'decoding_defects'")
+    return issues
 
 
 def _determine_risk_level(score: int) -> str:
@@ -753,6 +939,344 @@ def _evaluate_routing_transport(
     return capped_score, uncapped_total, evidence, positive_signals, missing_evidence, status
 
 
+def _evaluate_attachment_threats(
+    email_data: Optional[dict[str, Any]],
+) -> tuple[int, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], str, bool]:
+    """
+    Evaluate Attachment Threat Heuristics (Approved V5 Design).
+    Budget Cap: 35 points (PILLAR_WEIGHT_ATTACHMENT) with intra-pillar dampening and credit attribution.
+
+    Returns:
+        (capped_score, uncapped_total, evidence, positive_signals, missing_evidence, status, has_critical_executable_attachment)
+    """
+    evidence: list[dict[str, Any]] = []
+    positive_signals: list[dict[str, Any]] = []
+    missing_evidence: list[dict[str, str]] = []
+    status = "unusable"
+
+    # 1. Missing or None Input
+    if email_data is None or not isinstance(email_data, dict):
+        return 0, 0, evidence, positive_signals, [{"field": "attachment_analysis", "reason": "Email parser data not supplied."}], status, False
+
+    # 2. Missing attachments key or None
+    attachments = email_data.get("attachments")
+    if attachments is None:
+        return 0, 0, evidence, positive_signals, [{"field": "attachment_analysis", "reason": "No attachment metadata found in email data."}], status, False
+
+    # 3. Non-list attachments value
+    if not isinstance(attachments, list):
+        return 0, 0, evidence, positive_signals, [{"field": "attachment_analysis", "reason": f"Attachment metadata is malformed (expected list, got {type(attachments).__name__})."}], status, False
+
+    # 4. Confirmed empty attachment list
+    if len(attachments) == 0:
+        return 0, 0, evidence, positive_signals, missing_evidence, "no_attachments", False
+
+    # 5. Validate attachment records
+    dict_entries = [a for a in attachments if isinstance(a, dict)]
+    malformed_count = len(attachments) - len(dict_entries)
+
+    # All entries are malformed non-dict items
+    if len(dict_entries) == 0:
+        return 0, 0, evidence, positive_signals, [{"field": "attachment_analysis", "reason": f"Attachment list contains only malformed non-dictionary entries ({malformed_count} invalid record(s))."}], "unusable", False
+
+    # Keep every correctly typed field so valid threat evidence survives partial records.
+    valid_entries: list[dict[str, Any]] = []
+    partial_reasons: list[str] = []
+    for index, record in enumerate(dict_entries, start=1):
+        issues = _attachment_record_issues(record)
+        normalized = {
+            field: value for field, value in record.items()
+            if field in _ATTACHMENT_FIELD_TYPES
+            and isinstance(value, _ATTACHMENT_FIELD_TYPES[field])
+            and not (field == "size_bytes" and (isinstance(value, bool) or value < 0))
+        }
+        if "decoding_defects" in normalized and isinstance(normalized["decoding_defects"], list):
+            normalized["decoding_defects"] = [d for d in normalized["decoding_defects"] if isinstance(d, str)]
+        valid_entries.append(normalized)
+        if issues:
+            partial_reasons.append(f"Attachment record {index}: " + ", ".join(issues) + ".")
+
+    if malformed_count:
+        partial_reasons.append(f"{malformed_count} non-dictionary attachment record(s) could not be evaluated.")
+    if partial_reasons:
+        missing_evidence.append({"field": "attachment_analysis", "reason": "Partial attachment evaluation. " + " ".join(partial_reasons)})
+        status = "partial"
+    else:
+        status = "complete"
+
+    # Eligibility is based on metadata indicating an extension in the critical-floor allowlist;
+    # no payload content is inspected to establish executability.
+    has_critical_executable_attachment = False
+    for att in valid_entries:
+        if att.get("is_dangerous_extension"):
+            det_ext = str(att.get("detected_dangerous_extension") or "").lower()
+            if not det_ext:
+                _, ext = os.path.splitext(str(att.get("sanitized_filename") or att.get("filename") or "").lower())
+                det_ext = ext
+            if det_ext in CRITICAL_FLOOR_EXTENSIONS:
+                has_critical_executable_attachment = True
+                break
+
+    # Collect indicators across all valid attachments
+    raw_findings: list[dict[str, Any]] = []
+
+    for att in valid_entries:
+        att_name = att.get("sanitized_filename") or att.get("filename") or "unnamed_attachment"
+        has_any_threat = False
+
+        is_dangerous = att.get("is_dangerous_extension") is True
+        det_ext = str(att.get("detected_dangerous_extension") or "").lower()
+        if not det_ext and is_dangerous:
+            _, ext = os.path.splitext(att_name.lower())
+            det_ext = ext
+
+        has_double = att.get("has_double_extension") is True
+        double_ext = str(att.get("double_extension_detected") or "").lower()
+
+        is_mismatch = att.get("is_mime_mismatch") is True
+        ctype = str(att.get("content_type") or "").strip()
+        if not ctype:
+            m_det = att.get("mime_mismatch_details")
+            if isinstance(m_det, dict):
+                ctype = str(m_det.get("declared") or "").strip()
+            elif isinstance(m_det, str):
+                m = re.search(r"MIME type ['\"]?([^'\";\s]+)", m_det, re.IGNORECASE)
+                if m:
+                    ctype = m.group(1).strip()
+        if not ctype:
+            ctype = "application/octet-stream"
+
+        defects = att.get("decoding_defects") or []
+        payload_err = att.get("payload_error")
+
+        # 1. Primary extension threat category
+        if is_dangerous:
+            has_any_threat = True
+            if det_ext in EXECUTABLE_EXTENSIONS:
+                base_pts = 30
+                sev = "critical"
+                ind_label = "executable_extension"
+                ev_id = "ATTACHMENT_EXECUTABLE_EXTENSION"
+                title = f"Executable Attachment Payload ({det_ext})"
+                explanation = (
+                    f"Attachment '{att_name}' carries high-risk executable or script extension '{det_ext}' "
+                    f"commonly leveraged for malware delivery (suspicious metadata; contents were not executed)."
+                )
+            elif det_ext in MACRO_EXTENSIONS:
+                base_pts = 25
+                sev = "high"
+                ind_label = "macro_extension"
+                ev_id = "ATTACHMENT_MACRO_EXTENSION"
+                title = f"Macro-Enabled Document Attachment ({det_ext})"
+                explanation = (
+                    f"Attachment '{att_name}' carries macro-enabled document extension '{det_ext}' "
+                    f"capable of executing embedded weaponized VBA scripts."
+                )
+            elif det_ext in RESTRICTED_EXTENSIONS:
+                base_pts = 20
+                sev = "high"
+                ind_label = "restricted_extension"
+                ev_id = "ATTACHMENT_RESTRICTED_EXTENSION"
+                title = f"Restricted Script/Config Attachment ({det_ext})"
+                explanation = (
+                    f"Attachment '{att_name}' carries restricted script or configuration extension '{det_ext}'."
+                )
+            else:
+                base_pts = 20
+                sev = "high"
+                ind_label = "restricted_extension"
+                ev_id = "ATTACHMENT_RESTRICTED_EXTENSION"
+                title = f"Dangerous Attachment Extension ({det_ext})"
+                explanation = (
+                    f"Attachment '{att_name}' carries high-risk extension '{det_ext}'."
+                )
+
+            raw_findings.append({
+                "id": ev_id,
+                "indicator": ind_label,
+                "title": title,
+                "severity": sev,
+                "base_points": base_pts,
+                "filename": att_name,
+                "explanation": explanation,
+            })
+
+        # 2. Double Extension Deception
+        if has_double:
+            has_any_threat = True
+            if is_dangerous:
+                # Overlapping / evasion modifier: +5 points
+                base_pts = 5
+                explanation = (
+                    f"Attachment '{att_name}' utilizes double extension '{double_ext}' to camouflage an executable/macro "
+                    f"payload behind a benign document extension."
+                )
+            else:
+                # Standalone double extension
+                base_pts = 25
+                explanation = (
+                    f"Attachment '{att_name}' utilizes double extension '{double_ext}' to camouflage an attachment "
+                    f"payload behind a benign document extension."
+                )
+
+            raw_findings.append({
+                "id": "ATTACHMENT_DOUBLE_EXTENSION",
+                "indicator": "double_extension",
+                "title": f"Double Extension Deception Technique ({double_ext})",
+                "severity": "high",
+                "base_points": base_pts,
+                "filename": att_name,
+                "explanation": explanation,
+            })
+
+        # 3. MIME Mismatch
+        if is_mismatch:
+            has_any_threat = True
+            corroborates_decoy = False
+            decoy_ext = None
+            if has_double:
+                extension_parts = _extract_double_extension_parts(att)
+                if extension_parts and _mime_corroborates_decoy(ctype, extension_parts[1]):
+                    corroborates_decoy = True
+                    decoy_ext = extension_parts[1]
+
+            if corroborates_decoy:
+                # Genuine corroborating evasion: declared MIME type matches deceptive decoy extension -> 0 additional points
+                raw_findings.append({
+                    "id": "ATTACHMENT_MIME_MISMATCH",
+                    "indicator": "mime_mismatch",
+                    "title": "Attachment MIME Type and Extension Discrepancy",
+                    "severity": "medium",
+                    "base_points": 0,
+                    "filename": att_name,
+                    "explanation": (
+                        f"Declared Content-Type '{ctype}' for attachment '{att_name}' matches the deceptive decoy "
+                        f"extension '{decoy_ext}'; recorded as corroborating forensic proof of double-extension camouflage."
+                    ),
+                })
+            else:
+                # Standalone MIME mismatch or unrelated double-extension mismatch: 15 points
+                if has_double:
+                    expl = (
+                        f"Declared Content-Type '{ctype}' for attachment '{att_name}' does not corroborate its deceptive "
+                        f"decoy extension '{decoy_ext or 'unknown'}' or payload extension, indicating independent evasion or misconfiguration."
+                    )
+                else:
+                    expl = (
+                        f"Declared Content-Type '{ctype}' for attachment '{att_name}' diverges from standard MIME "
+                        f"mapping for its file extension, indicating evasion or misconfiguration."
+                    )
+                raw_findings.append({
+                    "id": "ATTACHMENT_MIME_MISMATCH",
+                    "indicator": "mime_mismatch",
+                    "title": "Attachment MIME Type and Extension Discrepancy",
+                    "severity": "medium",
+                    "base_points": 15,
+                    "filename": att_name,
+                    "explanation": expl,
+                })
+
+        # 4. MIME Decoding Defects
+        if isinstance(defects, list) and len(defects) > 0:
+            has_any_threat = True
+            defect_names = ", ".join(str(d) for d in defects[:3])
+            raw_findings.append({
+                "id": "ATTACHMENT_MIME_DEFECTS",
+                "indicator": "mime_decoding_defects",
+                "title": f"Attachment MIME Decoding Defects ({len(defects)})",
+                "severity": "medium",
+                "base_points": 10,
+                "filename": att_name,
+                "explanation": (
+                    f"Attachment '{att_name}' exhibited {len(defects)} MIME decoding defect(s) ({defect_names}), "
+                    f"indicating malformed or non-standard MIME encoding."
+                ),
+            })
+
+        # 5. Payload Decoding Errors
+        if payload_err:
+            has_any_threat = True
+            raw_findings.append({
+                "id": "ATTACHMENT_PAYLOAD_ERROR",
+                "indicator": "payload_decode_error",
+                "title": "Attachment Payload Decoding Error",
+                "severity": "medium",
+                "base_points": 10,
+                "filename": att_name,
+                "explanation": (
+                    f"Attachment '{att_name}' failed payload extraction under declared Content-Transfer-Encoding: "
+                    f"{payload_err}."
+                ),
+            })
+
+        # Absence of metadata indicators is neutral; it is not evidence that a file is safe.
+
+    # Group indicators across attachments with diminishing returns
+    seen_indicators: dict[str, list[dict[str, Any]]] = {}
+    for item in raw_findings:
+        ind_key = f"{item.get('indicator')}_{item.get('base_points')}".upper()
+        if ind_key not in seen_indicators:
+            seen_indicators[ind_key] = []
+        seen_indicators[ind_key].append(item)
+
+    sorted_keys = sorted(
+        seen_indicators.keys(),
+        key=lambda k: (
+            -seen_indicators[k][0].get("base_points", 0),
+            str(seen_indicators[k][0].get("indicator", "")),
+        )
+    )
+    for ind_id in sorted_keys:
+        items = seen_indicators[ind_id]
+        items.sort(key=lambda x: str(x.get("filename", "")))
+        count = len(items)
+        sample = items[0]
+        base_score = sample.get("base_points", 0)
+        severity = sample.get("severity", "medium")
+        title = sample.get("title") or "Attachment Threat Indicator"
+        explanation = sample.get("explanation") or ""
+        evidence_id = sample.get("id") or f"ATTACHMENT_{ind_id}"
+        indicator_label = sample.get("indicator") or ind_id.lower()
+
+        if base_score == 0:
+            raw_pts = 0
+            dampened_pts = 0
+        else:
+            multiplier = 1.0
+            if count == 2:
+                multiplier = DIMINISHING_RETURNS_SCALE[1]
+            elif count >= 3:
+                multiplier = DIMINISHING_RETURNS_SCALE[2]
+            raw_pts = base_score * count
+            dampened_pts = round(base_score * multiplier)
+
+        if count > 1:
+            title = f"{title} (x{count})"
+            explanation += f" (Observed across {count} attachment instances with diminishing returns dampening)."
+
+        evidence.append({
+            "id": evidence_id,
+            "indicator": indicator_label,
+            "title": title,
+            "source_module": "email_parser",
+            "pillar": "attachment_threats",
+            "evidence_type": "heuristic_indicator",
+            "severity": severity,
+            "occurrence_count": count,
+            "base_points": base_score,
+            "raw_points": raw_pts,
+            "dampened_points": dampened_pts,
+            "pillar_cap_reduction": 0,
+            "effective_contribution": dampened_pts,
+            "score_contribution": dampened_pts,
+            "contribution": dampened_pts,
+            "explanation": explanation,
+        })
+
+    capped_score, uncapped_total, evidence = _attribute_pillar_budget(evidence, PILLAR_WEIGHT_ATTACHMENT)
+    return capped_score, uncapped_total, evidence, positive_signals, missing_evidence, status, has_critical_executable_attachment
+
+
 # ===========================================================================
 # RECOMMENDATIONS ENGINE
 # ===========================================================================
@@ -774,12 +1298,16 @@ def _generate_recommendations(
             recs.append("If this message claims to be from a financial or service provider, access your account directly via the official bookmarked URL.")
         if any("PAYLOAD" in eid or "SCHEME" in eid for eid in evidence_ids) or "executable_payload" in evidence_indicators:
             recs.append("Isolate the email and alert your system administrator: dangerous payload or script link detected.")
+        if any("ATTACHMENT" in eid for eid in evidence_ids) or any(ind in evidence_indicators for ind in ("dangerous_extension", "executable_extension", "macro_extension", "restricted_extension", "double_extension", "mime_mismatch", "mime_decoding_defects", "payload_decode_error")):
+            recs.append("Do NOT open or execute email attachments. Isolate message artifact and submit attachment hashes to your security team.")
         if any("AUTH" in eid for eid in evidence_ids):
             recs.append("Report message as spoofed/phishing to your IT security or mail administrator.")
     elif risk_level == RISK_LEVEL_MEDIUM:
         recs.append("Exercise caution: this message contains suspicious indicators.")
         recs.append("Verify the sender's identity through an independent, trusted channel (such as a phone call or direct message).")
         recs.append("Inspect destination URLs before navigating to them.")
+        if any("ATTACHMENT" in eid for eid in evidence_ids) or any(ind in evidence_indicators for ind in ("dangerous_extension", "executable_extension", "macro_extension", "restricted_extension", "double_extension", "mime_mismatch", "mime_decoding_defects", "payload_decode_error")):
+            recs.append("Do NOT open or execute email attachments. Isolate message artifact and submit attachment hashes to your security team.")
     elif risk_level == RISK_LEVEL_LOW:
         recs.append("Exercise standard vigilance. A minor informational anomaly was detected.")
     elif risk_level == RISK_LEVEL_NONE:
@@ -910,50 +1438,60 @@ def calculate_email_risk(
     if ai_data and isinstance(ai_data, dict):
         evaluated_modules.append("ai_text_analyzer")
 
-    # 3. Evaluate the 4 Pillars
+    # 3. Evaluate the Threat Pillars
     p1_score, p1_uncapped, p1_ev, p1_pos, p1_miss, p1_status = _evaluate_identity_and_auth(email_data, auth_data)
     p2_score, p2_uncapped, p2_ev, p2_pos, p2_miss, p2_status = _evaluate_url_threats(url_data)
     p3_score, p3_uncapped, p3_ev, p3_pos, p3_miss, p3_status = _evaluate_ai_content(ai_data)
     p4_score, p4_uncapped, p4_ev, p4_pos, p4_miss, p4_status = _evaluate_routing_transport(routing_data)
+    p5_score, p5_uncapped, p5_ev, p5_pos, p5_miss, p5_status, has_critical_executable_attachment = _evaluate_attachment_threats(email_data)
 
-    all_evidence = p1_ev + p2_ev + p3_ev + p4_ev
-    all_positive = p1_pos + p2_pos + p3_pos + p4_pos
-    all_missing = p1_miss + p2_miss + p3_miss + p4_miss
+    all_evidence = p1_ev + p2_ev + p3_ev + p4_ev + p5_ev
+    all_positive = p1_pos + p2_pos + p3_pos + p4_pos + p5_pos
+    all_missing = p1_miss + p2_miss + p3_miss + p4_miss + p5_miss
 
     p1_raw = sum(e.get("raw_points", 0) for e in p1_ev)
     p2_raw = sum(e.get("raw_points", 0) for e in p2_ev)
     p3_raw = sum(e.get("raw_points", 0) for e in p3_ev)
     p4_raw = sum(e.get("raw_points", 0) for e in p4_ev)
+    p5_raw = sum(e.get("raw_points", 0) for e in p5_ev)
 
-    total_capped_pillars = p1_score + p2_score + p3_score + p4_score
+    total_capped_pillars = p1_score + p2_score + p3_score + p4_score + p5_score
     total_raw_signals = sum(e.get("raw_points", 0) for e in all_evidence)
     total_dampened_points = sum(e.get("dampened_points", 0) for e in all_evidence)
-    total_pillar_cap_reduction = (p1_uncapped - p1_score) + (p2_uncapped - p2_score) + (p3_uncapped - p3_score) + (p4_uncapped - p4_score)
+    total_pillar_cap_reduction = (
+        (p1_uncapped - p1_score)
+        + (p2_uncapped - p2_score)
+        + (p3_uncapped - p3_score)
+        + (p4_uncapped - p4_score)
+        + (p5_uncapped - p5_score)
+    )
     total_multi_occurrence_dampening = max(0, total_raw_signals - total_dampened_points)
 
     # 4. Check for Inconclusive / Insufficient Data
-    if not evaluated_modules or all(s in ("not_evaluated", "no_urls", "no_hops") for s in [p1_status, p2_status, p3_status, p4_status]):
+    if not evaluated_modules or all(s in ("not_evaluated", "no_urls", "no_hops", "no_attachments", "partial", "unusable") for s in [p1_status, p2_status, p3_status, p4_status, p5_status]):
         if total_capped_pillars == 0:
             return {
                 "analysis_status": "inconclusive",
                 "risk_score": 0,
                 "risk_level": RISK_LEVEL_NONE,
-                "summary": "Insufficient module outputs provided to calculate an evidence-based risk score.",
-                "verdict_title": "Inconclusive Assessment",
+                "summary": "Risk evaluation inconclusive: no evaluable modules or threat indicators were supplied.",
+                "verdict_title": "Evaluation Inconclusive — Insufficient Data",
                 "pillar_scores": {
                     "identity_authentication": {"score": 0, "raw_score": 0, "uncapped_dampened_score": 0, "max_possible": PILLAR_WEIGHT_AUTH, "cap_reduction": 0, "status": p1_status, "signals_count": 0},
                     "url_threats": {"score": 0, "raw_score": 0, "uncapped_dampened_score": 0, "max_possible": PILLAR_WEIGHT_URL, "cap_reduction": 0, "status": p2_status, "signals_count": 0},
                     "ai_content_analysis": {"score": 0, "raw_score": 0, "uncapped_dampened_score": 0, "max_possible": PILLAR_WEIGHT_AI, "cap_reduction": 0, "status": p3_status, "signals_count": 0},
                     "routing_transport": {"score": 0, "raw_score": 0, "uncapped_dampened_score": 0, "max_possible": PILLAR_WEIGHT_ROUTING, "cap_reduction": 0, "status": p4_status, "signals_count": 0},
+                    "attachment_threats": {"score": 0, "raw_score": 0, "uncapped_dampened_score": 0, "max_possible": PILLAR_WEIGHT_ATTACHMENT, "cap_reduction": 0, "status": p5_status, "signals_count": 0},
                 },
                 "evidence": [],
                 "positive_signals": [],
                 "limitations": [
-                    "No forensic evidence could be extracted from provided inputs.",
-                    "Absence of threat indicators does not confirm legitimacy when critical verification modules were skipped or unavailable.",
+                    "Evaluation returned inconclusive due to absence of parsed module data.",
                 ],
                 "missing_evidence": all_missing or [{"field": "all", "reason": "No analysis modules supplied."}],
-                "recommended_actions": ["Provide valid module results or email data to perform a risk assessment."],
+                "recommended_actions": [
+                    "Resubmit message with at least one active parsing module (headers, URLs, body text, routing hops, or attachments).",
+                ],
                 "scoring_metadata": {
                     "engine_version": SCORING_VERSION,
                     "scoring_method": "Multi-Pillar Evidence Fusion with Proportional Cap Attribution",
@@ -966,9 +1504,15 @@ def calculate_email_risk(
                     "capped_pillar_scores_sum": 0,
                     "synergy_bonus": 0,
                     "mitigation_discount": 0,
+                    "mitigation_revoked_by_critical_payload": False,
                     "single_signal_safeguard_applied": False,
                     "single_signal_safeguard_reduction": 0,
+                    "critical_floor_applied": False,
+                    "critical_payload_floor_applied": False,
+                    "critical_floor_adjustment": 0,
+                    "has_critical_executable_attachment": False,
                     "pre_clamp_score": 0,
+                    "clamp_adjustment": 0,
                     "final_risk_score": 0,
                     "mathematical_reconciliation": "final_risk_score (0) = capped_pillar_scores_sum (0) + synergy_bonus (0) - mitigation_discount (0)",
                     "evaluated_modules": evaluated_modules,
@@ -978,12 +1522,13 @@ def calculate_email_risk(
     # 5. Cross-Pillar Synergies and Mitigation Adjustments
     # A. Multi-Vector Synergy Bonus:
     # Triggered when multiple independent pillars independently flag significant threats:
-    # (Auth >= 15, URLs >= 15, AI >= 15, Routing >= 10)
+    # (Auth >= 15, URLs >= 15, AI >= 15, Routing >= 10, Attachments >= 15)
     active_threat_pillars = (
         (1 if p1_score >= 15 else 0)
         + (1 if p2_score >= 15 else 0)
         + (1 if p3_score >= 15 else 0)
         + (1 if p4_score >= 10 else 0)
+        + (1 if p5_score >= 15 else 0)
     )
     synergy_bonus = 10 if active_threat_pillars >= 2 else 0
     if synergy_bonus > 0:
@@ -1006,11 +1551,14 @@ def calculate_email_risk(
             "explanation": "Multiple independent detection vectors independently confirmed significant threats.",
         })
 
-    # B. Mitigating Positive Signals (e.g. Valid DKIM + DMARC alignment)
-    # Mitigations cannot reduce score if an active critical payload or dangerous URI scheme is present
-    has_critical_payload = any(e.get("severity") == "critical" for e in all_evidence)
+    # B. Mitigating Positive Signals & Scoped Revocation Policy
+    # Mitigations revoked ONLY for critical URL payloads OR floor-eligible critical executable attachments
+    has_critical_url_payload = any(
+        e.get("pillar") == "url_threats" and e.get("severity") == "critical"
+        for e in all_evidence
+    )
     raw_mitigation_points = sum(p.get("mitigation_points", 0) for p in all_positive)
-    if has_critical_payload:
+    if has_critical_url_payload or has_critical_executable_attachment:
         total_mitigation = 0
         mitigation_revoked = True
     else:
@@ -1028,16 +1576,29 @@ def calculate_email_risk(
         if pre_safeguard_score > 25:
             safeguard_reduction = pre_safeguard_score - 25
             safeguard_applied = True
-            computed_score = 25
+            post_safeguard_score = 25
         else:
-            computed_score = pre_safeguard_score
+            post_safeguard_score = pre_safeguard_score
     else:
-        computed_score = pre_safeguard_score
+        post_safeguard_score = pre_safeguard_score
 
-    final_score = max(0, min(100, computed_score))
+    # D. Critical Payload Risk Floor (Medium-Risk Floor of 40)
+    # Applied when metadata indicates an allowlisted critical extension and composite score < 40.
+    critical_floor_applied = False
+    critical_floor_adjustment = 0
+    if has_critical_executable_attachment and post_safeguard_score < 40:
+        critical_floor_adjustment = 40 - post_safeguard_score
+        critical_floor_applied = True
+        post_floor_score = 40
+    else:
+        post_floor_score = post_safeguard_score
+
+    # E. Global Clamping [0, 100] & Clamp Adjustment
+    final_score = max(0, min(100, post_floor_score))
+    clamp_adjustment = final_score - post_floor_score
     risk_level = _determine_risk_level(final_score)
 
-    # D. Determine Risk Level & Explanatory Title
+    # F. Determine Explanatory Title
     if final_score <= THRESHOLD_NONE_MAX:
         # Distinguish confirmed clean verification from absence of evidence
         if all_missing and not all_positive:
@@ -1094,6 +1655,10 @@ def calculate_email_risk(
     )
     if safeguard_applied:
         reconciliation_str += f" - safeguard_reduction ({safeguard_reduction})"
+    if critical_floor_applied:
+        reconciliation_str += f" + critical_floor_adjustment ({critical_floor_adjustment})"
+    if clamp_adjustment != 0:
+        reconciliation_str += f" + clamp_adjustment ({clamp_adjustment})"
 
     analysis_status = "completed"
 
@@ -1140,6 +1705,15 @@ def calculate_email_risk(
                 "status": p4_status,
                 "signals_count": len(p4_ev),
             },
+            "attachment_threats": {
+                "score": p5_score,
+                "raw_score": p5_raw,
+                "uncapped_dampened_score": p5_uncapped,
+                "max_possible": PILLAR_WEIGHT_ATTACHMENT,
+                "cap_reduction": p5_uncapped - p5_score,
+                "status": p5_status,
+                "signals_count": len(p5_ev),
+            },
         },
         "evidence": all_evidence,
         "positive_signals": all_positive,
@@ -1161,7 +1735,12 @@ def calculate_email_risk(
             "mitigation_revoked_by_critical_payload": mitigation_revoked,
             "single_signal_safeguard_applied": safeguard_applied,
             "single_signal_safeguard_reduction": safeguard_reduction,
-            "pre_clamp_score": computed_score,
+            "critical_floor_applied": critical_floor_applied,
+            "critical_payload_floor_applied": critical_floor_applied,
+            "critical_floor_adjustment": critical_floor_adjustment,
+            "has_critical_executable_attachment": has_critical_executable_attachment,
+            "pre_clamp_score": post_floor_score,
+            "clamp_adjustment": clamp_adjustment,
             "final_risk_score": final_score,
             "mathematical_reconciliation": reconciliation_str,
             "evaluated_modules": evaluated_modules,

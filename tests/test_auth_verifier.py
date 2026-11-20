@@ -456,6 +456,21 @@ class TestEndToEndIntegration(unittest.TestCase):
         self.assertIn("observed_evidence", report)
         self.assertEqual(report["verifier_version"], "1.0.0")
 
+    def test_verify_authentication_dmarc_dns_temporary_error_is_indeterminate(self):
+        def temporary_dns_error(domain):
+            if domain.startswith("_dmarc."):
+                return [], "temperror", "No nameservers reachable"
+            return [], "none", "NXDOMAIN"
+
+        report = verify_authentication(
+            self.parsed,
+            self.raw_bytes,
+            dkim_dnsfunc=_mock_dkim_dns,
+            dns_txt_func=temporary_dns_error,
+        )
+        self.assertEqual(report["dmarc"]["result"], "temperror")
+        self.assertEqual(report["overall_result"], "indeterminate")
+
     def test_verify_authentication_invalid_inputs(self):
         res1 = verify_authentication("not a dict", b"raw")
         self.assertEqual(res1["overall_result"], "not_checked")

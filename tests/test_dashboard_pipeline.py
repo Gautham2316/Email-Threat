@@ -187,7 +187,23 @@ class TestDashboardPipelineDKIMFixture(unittest.TestCase):
 
     def test_exact_fixture_passes_dkim_in_pipeline(self):
         """The exact bundled samples/dkim_signed.eml passes DKIM verification through the pipeline."""
-        res = run_forensic_pipeline(DKIM_SIGNED_SAMPLE)
+        from auth_verifier import verify_authentication as real_verify_authentication
+
+        def verify_with_deterministic_dmarc(parsed_email, raw_bytes, dkim_dnsfunc=None):
+            def offline_dns(domain):
+                if domain == "_dmarc.example.com":
+                    return ["v=DMARC1; p=none"], "retrieved", None
+                return [], "none", "NXDOMAIN"
+
+            return real_verify_authentication(
+                parsed_email,
+                raw_bytes,
+                dkim_dnsfunc=dkim_dnsfunc,
+                dns_txt_func=offline_dns,
+            )
+
+        with patch("dashboard_pipeline.verify_authentication", side_effect=verify_with_deterministic_dmarc):
+            res = run_forensic_pipeline(DKIM_SIGNED_SAMPLE)
         self.assertEqual(res["status"], "success")
         self.assertIsNotNone(res["auth_result"])
         dkim_res = res["auth_result"]["dkim"]
