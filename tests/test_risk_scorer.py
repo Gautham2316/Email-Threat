@@ -1608,6 +1608,229 @@ class TestAttachmentRiskScoring(unittest.TestCase):
         self.assertEqual(risk["pillar_scores"]["attachment_threats"]["status"], "no_attachments")
         self.assertEqual(risk["risk_score"], 0)
 
+    def test_auto_analyze_defaults_to_offline_zero_dns(self):
+        """calculate_email_risk(..., auto_analyze=True) performs zero live DNS or HTTP calls by default."""
+        sample_path = os.path.join(SAMPLES_DIR, "phishing_sample.eml")
+        if not os.path.exists(sample_path):
+            self.skipTest(f"Sample not found: {sample_path}")
+        parsed = parse_email_file(sample_path)
+        with open(sample_path, "rb") as fh:
+            raw_bytes = fh.read()
+
+        with patch("src.auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected DNS")), \
+             patch("src.auth_verifier.dkim.get_txt", side_effect=AssertionError("Unexpected DKIM DNS")), \
+             patch("urllib.request.urlopen", side_effect=AssertionError("Unexpected HTTP request")):
+            risk = calculate_email_risk(email_data=parsed, raw_bytes=raw_bytes, auto_analyze=True)
+
+        self.assertEqual(risk["analysis_status"], "completed")
+        self.assertGreaterEqual(risk["risk_score"], 70)
+
+    def test_nested_angle_brackets_cannot_bypass_display_name_spoofing_or_domain_extraction(self):
+        """Nested angle brackets in From header do not hide true sender domain or brand spoofing."""
+        from risk_scorer import _extract_domain, _check_display_name_spoofing
+
+        crafted_from = '"PayPal <legit@paypal.com>" <evil@attacker-domain.example>'
+        self.assertEqual(_extract_domain(crafted_from), "attacker-domain.example")
+        is_spoof, brand, dom = _check_display_name_spoofing(crafted_from)
+        self.assertTrue(is_spoof)
+        self.assertEqual(brand, "paypal")
+        self.assertEqual(dom, "attacker-domain.example")
+
+        parsed_crafted = {
+            "email_metadata": {
+                "from": crafted_from,
+                "return_path": "<bounce@attacker-domain.example>",
+            },
+            "headers": {},
+            "urls": [],
+            "attachments": [],
+        }
+        risk = calculate_email_risk(parsed_email=parsed_crafted)
+        ev_ids = {e["id"] for e in risk["evidence"]}
+        self.assertIn("AUTH_DISPLAY_NAME_BRAND_MISMATCH", ev_ids)
+
+    def test_no_headers_routing_reports_no_hops_and_unavailable_geoip_records_missing_evidence(self):
+        """Zero Received headers map to status 'no_hops', and unavailable GeoIP populates ip_geolocation missing_evidence."""
+        no_hdr_routing = analyze_email_routing([])
+        risk_no_hops = calculate_email_risk(routing_result=no_hdr_routing)
+        self.assertEqual(risk_no_hops["pillar_scores"]["routing_transport"]["status"], "no_hops")
+        missing_fields = {m["field"] for m in risk_no_hops["missing_evidence"]}
+        self.assertIn("ip_geolocation", missing_fields)
+
+        missing_db_routing = analyze_email_routing(
+            ["from relay ([93.184.216.34]) by mx.example; Mon, 20 Oct 2026 10:00:00 +0000"],
+            config={"geoip_db_path": "C:/does_not_exist/GeoLite2-City.mmdb"},
+        )
+        risk_miss_geo = calculate_email_risk(routing_result=missing_db_routing)
+        miss_fields2 = {m["field"] for m in risk_miss_geo["missing_evidence"]}
+        self.assertIn("ip_geolocation", miss_fields2)
+
+    def test_url_198_51_100_24_documentation_ip_score_reconciliation_preserves_weights(self):
+        """198.51.100.24 TEST-NET-2 URL preserves 10pt non-public base weight without labeling it ordinary private."""
+        from url_analyzer import analyze_urls
+
+        url_res = analyze_urls("http://198.51.100.24/login")
+        # Module 3 standalone heuristic: HTTP(+5) + IP_HOST_DOCUMENTATION(+25) + PHISHING_KEYWORD_PRESENT(+5) = 35
+        self.assertEqual(url_res["max_risk_score"], 35)
+        mod3_ids = {i["id"]: i["score_contribution"] for i in url_res["results"][0]["indicators"]}
+        self.assertEqual(mod3_ids["INSECURE_HTTP_SCHEME"], 5)
+        self.assertEqual(mod3_ids["IP_HOST_DOCUMENTATION"], 25)
+        self.assertEqual(mod3_ids["PHISHING_KEYWORD_PRESENT"], 5)
+
+        risk = calculate_email_risk(url_result=url_res)
+        url_pillar = risk["pillar_scores"]["url_threats"]
+        # Five-pillar normalization preserves 5 + 10 (non-public doc IP) + 5 = 20
+        self.assertEqual(url_pillar["score"], 20)
+        self.assertEqual(url_pillar["uncapped_dampened_score"], 20)
+        self.assertEqual(url_pillar["cap_reduction"], 0)
+        ev_map = {e["id"]: e["score_contribution"] for e in risk["evidence"] if e["pillar"] == "url_threats"}
+        self.assertEqual(ev_map, {
+            "URL_INSECURE_HTTP_SCHEME": 5,
+            "URL_IP_HOST_DOCUMENTATION": 10,
+            "URL_PHISHING_KEYWORD_PRESENT": 5,
+        })
+        self.assertEqual(sum(ev_map.values()), url_pillar["score"])
+
+    def test_inert_js_attachment_text_mime_terminology_and_score_preserved(self):
+        """Inert .js with text/plain uses metadata-accurate wording while preserving 40-pt critical floor."""
+        email_inert_js = {
+            "file_metadata": {"filename": "07_inert.eml", "size_bytes": 512, "sha256": "7" * 64},
+            "email_metadata": {
+                "from": "sender@example.com",
+                "return_path": "sender@example.com",
+                "to": "user@example.com",
+                "subject": "PO Update",
+            },
+            "headers": {},
+            "urls": [],
+            "attachments": [
+                {
+                    "filename": "PurchaseOrder_Update.js",
+                    "sanitized_filename": "PurchaseOrder_Update.js",
+                    "content_type": "text/plain",
+                    "content_disposition": "attachment",
+                    "size_bytes": 120,
+                    "sha256": "a" * 64,
+                    "is_dangerous_extension": True,
+                    "detected_dangerous_extension": ".js",
+                    "has_double_extension": False,
+                    "double_extension_detected": None,
+                    "is_mime_mismatch": True,
+                    "mime_mismatch_details": "Dangerous extension '.js' disguised with benign MIME type 'text/plain'",
+                    "is_inline": False,
+                    "content_id": None,
+                    "is_nameless": False,
+                    "payload_error": None,
+                    "decoding_defects": [],
+                }
+            ],
+        }
+        ai_benign = {
+            "model_metadata": {"model_status": "loaded"},
+            "classification": {"semantic_verdict": "legitimate", "confidence": 0.99},
+        }
+        risk = calculate_email_risk(email_data=email_inert_js, ai_data=ai_benign)
+
+        # Scoring formulas, pillar budgets, caps, revocation, and critical floor remain unchanged
+        self.assertEqual(risk["risk_score"], 40)
+        self.assertEqual(risk["risk_level"], "medium")
+        att_pillar = risk["pillar_scores"]["attachment_threats"]
+        self.assertEqual(att_pillar["score"], 35)
+        self.assertEqual(att_pillar["uncapped_dampened_score"], 45)
+        self.assertEqual(att_pillar["cap_reduction"], 10)
+        meta = risk["scoring_metadata"]
+        self.assertTrue(meta["mitigation_revoked_by_critical_payload"])
+        self.assertEqual(meta["mitigation_discount"], 0)
+        self.assertTrue(meta["critical_floor_applied"])
+        self.assertEqual(meta["critical_floor_adjustment"], 5)
+
+        ext_ev = next(e for e in risk["evidence"] if e["id"] == "ATTACHMENT_EXECUTABLE_EXTENSION")
+        self.assertNotIn("Executable Attachment Payload", ext_ev["title"])
+        self.assertIn("Extension Detected (.js)", ext_ev["title"])
+        self.assertIn("not inspected", ext_ev["explanation"].lower())
+        self.assertEqual(ext_ev["effective_contribution"], 23)
+
+        mismatch_ev = next(e for e in risk["evidence"] if e["id"] == "ATTACHMENT_MIME_MISMATCH")
+        self.assertEqual(mismatch_ev["effective_contribution"], 12)
+        self.assertIn("not inspected", mismatch_ev["explanation"].lower())
+        self.assertNotIn("positive security verification", risk["summary"].lower())
+
+    def test_benign_ai_and_clean_urls_never_suppress_incomplete_checks_or_claim_verification(self):
+        """Benign AI and URL heuristics are separated from crypto auth and preserve incomplete warnings."""
+        auth_unverified = {
+            "spf": {"independent_result": "not_checked"},
+            "dkim": {"overall_result": "unavailable"},
+            "dmarc": {"result": "indeterminate"},
+        }
+        url_clean = {
+            "total_urls_analyzed": 1,
+            "max_risk_score": 0,
+            "findings": [],
+            "results": [{"url": "https://example.org", "risk_score": 0, "indicators": []}],
+        }
+        ai_benign = {
+            "model_metadata": {"model_status": "loaded"},
+            "classification": {"semantic_verdict": "legitimate", "confidence": 0.99},
+        }
+        risk = calculate_email_risk(
+            auth_result=auth_unverified,
+            url_result=url_clean,
+            ai_result=ai_benign,
+        )
+
+        # Mitigation points preserved (5 URL + 8 AI = 13, clamped to 0), composite score unchanged
+        self.assertEqual(risk["risk_score"], 0)
+        self.assertEqual(risk["risk_level"], "none")
+        self.assertEqual(risk["scoring_metadata"]["mitigation_discount"], 13)
+        self.assertEqual(risk["scoring_metadata"]["clamp_adjustment"], 13)
+
+        # Separated categories: 0 crypto verifications, 2 benign heuristics
+        self.assertEqual(risk["cryptographic_verifications"], [])
+        self.assertEqual(
+            {s["id"] for s in risk["benign_heuristics"]},
+            {"AI_LEGITIMATE_CONTENT_PREDICTION", "URL_ALL_CLEAN"},
+        )
+
+        # Never claims security verification confirmed; communicates incomplete verification accurately
+        self.assertNotIn("positive security verification", risk["summary"].lower())
+        self.assertIn("benign heuristic", risk["summary"].lower())
+        self.assertIn("unverified or missing", risk["summary"].lower())
+        self.assertIn("Incomplete Verification", risk["verdict_title"])
+        self.assertTrue(
+            any("incomplete or skipped" in rec.lower() for rec in risk["recommended_actions"])
+        )
+
+        # Status distinction preserved for not_checked / unavailable / indeterminate without penalty
+        missing_by_field = {m["field"]: m.get("status") for m in risk["missing_evidence"]}
+        self.assertEqual(missing_by_field.get("spf"), "not_checked")
+        self.assertEqual(missing_by_field.get("dkim"), "unavailable")
+        self.assertEqual(missing_by_field.get("dmarc"), "indeterminate")
+
+    def test_verified_dkim_and_dmarc_reported_separately_from_heuristics(self):
+        """Actual DKIM and DMARC passes populate cryptographic_verifications cleanly."""
+        auth_verified = {
+            "spf": {"independent_result": "not_checked"},
+            "dkim": {"overall_result": "pass"},
+            "dmarc": {"result": "pass"},
+        }
+        ai_benign = {
+            "model_metadata": {"model_status": "loaded"},
+            "classification": {"semantic_verdict": "legitimate", "confidence": 0.95},
+        }
+        risk = calculate_email_risk(auth_result=auth_verified, ai_result=ai_benign)
+
+        self.assertEqual(risk["risk_score"], 0)
+        self.assertEqual(
+            {s["id"] for s in risk["cryptographic_verifications"]},
+            {"AUTH_DKIM_PASS", "AUTH_DMARC_PASS"},
+        )
+        self.assertEqual(
+            {s["id"] for s in risk["benign_heuristics"]},
+            {"AI_LEGITIMATE_CONTENT_PREDICTION"},
+        )
+        self.assertIn("2 successful authentication check(s) verified", risk["summary"])
+        self.assertIn("1 benign heuristic signal(s) observed", risk["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

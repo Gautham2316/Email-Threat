@@ -159,7 +159,7 @@ def get_cached_model(cache_key: str) -> tuple[Any, Any] | None:
 def load_model_and_tokenizer(
     model_id: str = DEFAULT_MODEL_ID,
     device: Optional[str] = None,
-    local_files_only: bool = False,
+    local_files_only: bool = True,
     cache_dir: Optional[str] = None,
 ) -> tuple[Any, Any, str, str | None]:
     """
@@ -172,7 +172,7 @@ def load_model_and_tokenizer(
     device : str, optional
         Target inference device ('cpu', 'cuda', etc.).
     local_files_only : bool
-        If True, only load from local cache without connecting to Hugging Face Hub.
+        If True (default), only load from local cache without contacting Hugging Face Hub.
     cache_dir : str, optional
         Custom cache directory path.
 
@@ -222,10 +222,17 @@ def load_model_and_tokenizer(
             return tokenizer, model, MODEL_STATUS_LOADED, None
 
         except (OSError, EnvironmentError) as exc:
-            err_msg = (
-                f"Model '{model_id}' could not be loaded from local cache or hub: {exc}. "
-                "Ensure model weights are downloaded or local_files_only is appropriately set."
-            )
+            if local_files_only:
+                err_msg = (
+                    f"Model '{model_id}' is not available in the local cache "
+                    "(automatic Hugging Face downloads are disabled by default): "
+                    f"{exc}. Enable model downloads explicitly if you wish to fetch weights."
+                )
+            else:
+                err_msg = (
+                    f"Model '{model_id}' could not be loaded from local cache or hub: {exc}. "
+                    "Ensure model weights are downloaded or network access is available."
+                )
             return None, None, MODEL_STATUS_UNAVAILABLE, err_msg
         except Exception as exc:
             err_msg = f"Unexpected error loading model '{model_id}': {exc}"
@@ -473,7 +480,8 @@ def analyze_email_text(
         - 'model_id': str (default: 'aamoshdahal/email-phishing-distilbert-finetuned')
         - 'max_length': int (default: 512)
         - 'device': str ('cpu', 'cuda', etc.)
-        - 'local_files_only': bool (default: False)
+        - 'local_files_only': bool (default: True)
+        - 'allow_model_download': bool (default: False; opt-in to contact Hugging Face Hub)
         - 'label_mapping': dict (overrides default label-to-verdict mapping)
         - 'mapping_evidence': str (documentation of label evidence)
         - 'custom_classifier': callable/mock for testing or custom inference
@@ -488,7 +496,10 @@ def analyze_email_text(
     model_id = config.get("model_id", DEFAULT_MODEL_ID)
     max_length = int(config.get("max_length", DEFAULT_MAX_LENGTH))
     device = config.get("device")
-    local_files_only = bool(config.get("local_files_only", False))
+    if "allow_model_download" in config and "local_files_only" not in config:
+        local_files_only = not bool(config.get("allow_model_download"))
+    else:
+        local_files_only = bool(config.get("local_files_only", True))
     label_mapping = config.get("label_mapping", DEFAULT_LABEL_MAPPING)
     custom_evidence = config.get("mapping_evidence")
 
@@ -521,6 +532,8 @@ def analyze_email_text(
                 "max_length": max_length,
                 "is_truncated": False,
                 "device": device or "not_applicable",
+                "local_files_only": local_files_only,
+                "download_authorized": not local_files_only,
                 "error_reason": None,
             },
             "text_extracted": text_extracted_meta,
@@ -597,6 +610,8 @@ def analyze_email_text(
                 "max_length": max_length,
                 "is_truncated": False,
                 "device": device or "unknown",
+                "local_files_only": local_files_only,
+                "download_authorized": not local_files_only,
                 "error_reason": model_error,
             },
             "text_extracted": text_extracted_meta,
@@ -651,6 +666,8 @@ def analyze_email_text(
             "max_length": max_length,
             "is_truncated": is_truncated,
             "device": device or "cpu",
+            "local_files_only": local_files_only,
+            "download_authorized": not local_files_only,
             "error_reason": None,
         },
         "text_extracted": text_extracted_meta,

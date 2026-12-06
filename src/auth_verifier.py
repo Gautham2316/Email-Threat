@@ -104,11 +104,12 @@ def _get_dkim_signature_headers(raw_bytes: bytes) -> list[str]:
 def _build_spf_result(
     parsed_result: dict[str, Any],
     *,
+    allow_live_dns: bool = False,
     dns_txt_func: Callable | None = None,
 ) -> dict[str, Any]:
     """Build the SPF section.
     independent_result is always not_checked for uploaded files.
-    dns_policy: DNS TXT lookup ONLY - mechanisms NOT evaluated.
+    dns_policy: DNS TXT lookup ONLY when authorized - mechanisms NOT evaluated.
     mta_reported: Received-SPF preserved as UNTRUSTED evidence.
     """
     result: dict[str, Any] = {
@@ -120,6 +121,7 @@ def _build_spf_result(
             'domain_queried': None,
             'domain_source': None,
             'lookup_result': 'not_checked',
+            'dns_lookup_performed': False,
             'raw_record': None,
             'retrieval_note': (
                 'Only the raw SPF DNS TXT record has been retrieved. '
@@ -157,9 +159,20 @@ def _build_spf_result(
         result['warnings'].append(
             'Return-Path header absent/unparseable; SPF DNS lookup skipped.')
         result['dns_policy']['error'] = 'No envelope-sender domain available'
+    elif dns_txt_func is None and not allow_live_dns:
+        result['dns_policy']['domain_queried'] = envelope_domain
+        result['dns_policy']['domain_source'] = 'Return-Path header (untrusted)'
+        result['dns_policy']['lookup_result'] = 'not_checked'
+        result['dns_policy']['dns_lookup_performed'] = False
+        result['dns_policy']['retrieval_note'] = (
+            'Live DNS lookup is disabled (allow_live_dns=False); '
+            'SPF DNS TXT record was not retrieved.')
+        result['warnings'].append(
+            'SPF DNS TXT lookup skipped (live DNS disabled).')
     else:
         result['dns_policy']['domain_queried'] = envelope_domain
         result['dns_policy']['domain_source'] = 'Return-Path header (untrusted)'
+        result['dns_policy']['dns_lookup_performed'] = True
         query_fn = dns_txt_func or _query_txt_records
         records, status, dns_error = query_fn(envelope_domain)
         if status == 'retrieved':
@@ -201,10 +214,10 @@ def _build_spf_result(
 
 def _verify_one_dkim_signature(
     raw_bytes: bytes, idx: int, raw_sig_header: str,
-    *, dnsfunc: Callable | None = None,
+    *, allow_live_dns: bool = False, dnsfunc: Callable | None = None,
 ) -> dict[str, Any]:
     """Verify one DKIM signature via dkimpy on original raw bytes.
-    Results: pass | fail | permerror | temperror | indeterminate
+    Results: pass | fail | permerror | temperror | not_checked | indeterminate
     """
     tags = _parse_tag_value_list(raw_sig_header)
     entry: dict[str, Any] = {
@@ -220,6 +233,7 @@ def _verify_one_dkim_signature(
         'timestamp_signed': tags.get('t'),
         'timestamp_expiry': tags.get('x'),
         'public_key_retrieved': False,
+        'dns_lookup_performed': False,
         'result': 'indeterminate',
         'error': None,
         'method': 'dkimpy_DKIM.verify_cryptographic',
@@ -237,6 +251,15 @@ def _verify_one_dkim_signature(
         entry['error'] = 'DKIM signature missing required d= or s= tag'
         return entry
 
+    if dnsfunc is None and not allow_live_dns:
+        entry['result'] = 'not_checked'
+        entry['dns_lookup_performed'] = False
+        entry['error'] = (
+            'Live DNS lookup is disabled (allow_live_dns=False); '
+            'DKIM public key was not retrieved.')
+        return entry
+
+    entry['dns_lookup_performed'] = True
     effective_dnsfunc = dnsfunc if dnsfunc is not None else dkim.get_txt
     dns_name = f"{entry['selector']}._domainkey.{entry['domain']}."
     try:
@@ -262,9 +285,7 @@ def _verify_one_dkim_signature(
         entry['error'] = f"Error retrieving DKIM public key: {exc}"
         return entry
 
-    verify_kwargs: dict[str, Any] = {}
-    if dnsfunc is not None:
-        verify_kwargs['dnsfunc'] = dnsfunc
+    verify_kwargs: dict[str, Any] = {'dnsfunc': effective_dnsfunc}
     try:
         d = dkim.DKIM(raw_bytes)
         verified = d.verify(idx=idx, **verify_kwargs)
@@ -285,11 +306,11 @@ def _verify_one_dkim_signature(
 
 def _build_dkim_result(
     parsed_result: dict[str, Any], raw_bytes: bytes,
-    *, dnsfunc: Callable | None = None,
+    *, allow_live_dns: bool = False, dnsfunc: Callable | None = None,
 ) -> dict[str, Any]:
     """Build DKIM section by verifying every DKIM-Signature header.
     raw_bytes must be original .eml bytes - dkimpy hashes the exact sequence.
-    overall_result: none | pass | fail | permerror | temperror
+    overall_result: none | pass | fail | permerror | temperror | not_checked
     """
     out: dict[str, Any] = {
         'overall_result': 'none',
@@ -306,7 +327,8 @@ def _build_dkim_result(
         return out
     any_pass = False
     for idx, hdr in enumerate(sig_headers):
-        entry = _verify_one_dkim_signature(raw_bytes, idx, hdr, dnsfunc=dnsfunc)
+        entry = _verify_one_dkim_signature(
+            raw_bytes, idx, hdr, allow_live_dns=allow_live_dns, dnsfunc=dnsfunc)
         out['signatures'].append(entry)
         if entry['result'] == 'pass':
             any_pass = True
@@ -321,7 +343,20 @@ def _build_dkim_result(
             'At least one DKIM signature cryptographically verified.')
     else:
         sig_results = [s['result'] for s in out['signatures']]
-        if all(r == 'permerror' for r in sig_results):
+        if all(r == 'not_checked' for r in sig_results):
+            out['overall_result'] = 'not_checked'
+            out['overall_result_reason'] = (
+                'DKIM public-key DNS retrieval is disabled (allow_live_dns=False); '
+                'cryptographic verification was not performed.')
+            out['warnings'].append(
+                'DKIM DNS key retrieval skipped (live DNS disabled).')
+        elif 'not_checked' in sig_results and 'fail' not in sig_results:
+            out['overall_result'] = 'not_checked'
+            out['overall_result_reason'] = (
+                'DKIM verification incomplete because live DNS is disabled.')
+            out['warnings'].append(
+                'DKIM DNS key retrieval skipped (live DNS disabled).')
+        elif all(r == 'permerror' for r in sig_results):
             out['overall_result'] = 'permerror'
             out['overall_result_reason'] = (
                 'All signatures had permanent errors (key not found/malformed).')
@@ -379,6 +414,9 @@ def _check_dkim_alignment(
     if overall == 'none':
         aln['reason'] = 'No DKIM-Signature header present'
         return aln
+    if overall == 'not_checked':
+        aln['reason'] = 'DKIM verification not performed (not_checked); alignment not checked'
+        return aln
     if overall == 'temperror':
         aln['reason'] = 'DNS temperror; DKIM key retrieval failed'
         return aln
@@ -423,6 +461,7 @@ def _build_dmarc_result(
     spf_result: dict[str, Any],
     dkim_result: dict[str, Any],
     *,
+    allow_live_dns: bool = False,
     dns_txt_func: Callable | None = None,
 ) -> dict[str, Any]:
     """Build DMARC section.
@@ -435,8 +474,8 @@ def _build_dmarc_result(
         'domain_checked': None,
         'domain_source': 'From header (header-from domain)',
         'dns_lookup': {
-            'lookup_result': 'not_checked', 'dmarc_dns_name': None,
-            'raw_record': None, 'error': None,
+            'lookup_result': 'not_checked', 'dns_lookup_performed': False,
+            'dmarc_dns_name': None, 'raw_record': None, 'error': None,
         },
         'policy': None,
         'alignment': {'dkim': None, 'spf': None},
@@ -450,9 +489,30 @@ def _build_dmarc_result(
         return out
     out['domain_checked'] = from_domain
 
-    query_fn = dns_txt_func or _query_txt_records
     dmarc_name = f"_dmarc.{from_domain}"
     out['dns_lookup']['dmarc_dns_name'] = dmarc_name
+
+    if dns_txt_func is None and not allow_live_dns:
+        out['result'] = 'not_checked'
+        out['result_reason'] = (
+            'Live DNS lookup is disabled (allow_live_dns=False); '
+            'DMARC DNS policy was not retrieved.')
+        out['dns_lookup']['lookup_result'] = 'not_checked'
+        out['dns_lookup']['dns_lookup_performed'] = False
+        out['alignment']['dkim'] = {
+            'result': 'not_checked',
+            'mode': None,
+            'dkim_d_domain': None,
+            'header_from_domain': from_domain,
+            'org_domain_match': None,
+            'reason': 'DMARC policy not retrieved (live DNS disabled).',
+        }
+        out['alignment']['spf'] = _check_spf_alignment(spf_result, from_domain, 'r')
+        out['warnings'].append('DMARC DNS lookup skipped (live DNS disabled).')
+        return out
+
+    query_fn = dns_txt_func or _query_txt_records
+    out['dns_lookup']['dns_lookup_performed'] = True
     all_txt, status, dns_err = query_fn(dmarc_name)
 
     if status == 'temperror':
@@ -528,6 +588,14 @@ def _derive_overall_result(
     dk = dkim.get('overall_result', 'not_checked')
     if dr == 'pass':
         return 'pass', 'DMARC pass via verified DKIM alignment'
+    if dr == 'not_checked':
+        if dk == 'pass':
+            return 'not_checked', (
+                'DKIM signature verified, but DMARC DNS policy check was skipped '
+                '(live DNS disabled)')
+        return 'not_checked', (
+            'Live DNS lookups disabled or insufficient data; '
+            'authentication checks not performed')
     if dr == 'none':
         if dk == 'pass':
             return 'indeterminate', (
@@ -559,6 +627,9 @@ def _build_summary(
         parts.append(f"DKIM: all {len(sigs)} sig(s) failed.")
     elif dr == 'none':
         parts.append('DKIM: no DKIM-Signature; email is unsigned.')
+    elif dr == 'not_checked':
+        parts.append(
+            f"DKIM: {len(sigs)} sig(s) found; key lookup skipped (live DNS disabled).")
     else:
         parts.append(f"DKIM: error ({dr}).")
     dns_r = spf.get('dns_policy', {}).get('lookup_result', 'not_checked')
@@ -578,6 +649,7 @@ def verify_authentication(
     parsed_result: dict[str, Any],
     raw_bytes: bytes,
     *,
+    allow_live_dns: bool = False,
     dkim_dnsfunc: Callable | None = None,
     dns_txt_func: Callable | None = None,
 ) -> dict[str, Any]:
@@ -587,12 +659,13 @@ def verify_authentication(
     ----------
     parsed_result : dict  Output of Module 1 parse_email_file(). Never modified.
     raw_bytes : bytes     Original .eml bytes (open(...,'rb')). Must be unmodified.
+    allow_live_dns : bool Explicit opt-in for live DNS queries (default: False).
     dkim_dnsfunc : callable | None   Custom DNS func for DKIM (dkimpy) tests.
     dns_txt_func : callable | None   Custom DNS TXT func for SPF and DMARC tests.
 
     Returns
     -------
-    dict  Keys: observed_evidence, spf, dkim, dmarc, overall_result,
+    dict  Keys: observed_evidence, spf, dkim, dmarc, dns_authorization, overall_result,
                overall_result_reason, summary, verified_at, verifier_version, warnings
     """
     if not isinstance(parsed_result, dict):
@@ -623,10 +696,13 @@ def verify_authentication(
             'UNTRUSTED - Written by mail servers in delivery path.'),
     }
 
-    spf_result = _build_spf_result(parsed_result, dns_txt_func=dns_txt_func)
-    dkim_result = _build_dkim_result(parsed_result, raw_bytes, dnsfunc=dkim_dnsfunc)
+    spf_result = _build_spf_result(
+        parsed_result, allow_live_dns=allow_live_dns, dns_txt_func=dns_txt_func)
+    dkim_result = _build_dkim_result(
+        parsed_result, raw_bytes, allow_live_dns=allow_live_dns, dnsfunc=dkim_dnsfunc)
     dmarc_result = _build_dmarc_result(
-        parsed_result, spf_result, dkim_result, dns_txt_func=dns_txt_func)
+        parsed_result, spf_result, dkim_result,
+        allow_live_dns=allow_live_dns, dns_txt_func=dns_txt_func)
 
     overall, overall_reason = _derive_overall_result(spf_result, dkim_result, dmarc_result)
     summary = _build_summary(spf_result, dkim_result, dmarc_result, overall)
@@ -635,11 +711,31 @@ def verify_authentication(
         + dkim_result.get('warnings', [])
         + dmarc_result.get('warnings', []))
 
+    spf_performed = bool(spf_result.get('dns_policy', {}).get('dns_lookup_performed'))
+    dkim_performed = any(
+        bool(s.get('dns_lookup_performed')) for s in dkim_result.get('signatures', []))
+    dmarc_performed = bool(dmarc_result.get('dns_lookup', {}).get('dns_lookup_performed'))
+    if allow_live_dns:
+        dns_auth_status = 'live_dns_enabled'
+    elif dkim_dnsfunc is not None or dns_txt_func is not None:
+        dns_auth_status = 'offline_custom_resolver'
+    else:
+        dns_auth_status = 'disabled_local_only'
+
     return {
         'observed_evidence': observed,
         'spf': spf_result,
         'dkim': dkim_result,
         'dmarc': dmarc_result,
+        'dns_authorization': {
+            'allow_live_dns': bool(allow_live_dns),
+            'custom_dkim_resolver': dkim_dnsfunc is not None,
+            'custom_txt_resolver': dns_txt_func is not None,
+            'spf_dns_performed': spf_performed,
+            'dkim_dns_performed': dkim_performed,
+            'dmarc_dns_performed': dmarc_performed,
+            'status': dns_auth_status,
+        },
         'overall_result': overall,
         'overall_result_reason': overall_reason,
         'summary': summary,

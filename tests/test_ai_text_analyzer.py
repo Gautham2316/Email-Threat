@@ -355,12 +355,12 @@ class TestModelCachingAndReuse(unittest.TestCase):
 
     def test_model_caching_and_clear(self):
         clear_model_cache()
-        self.assertIsNone(get_cached_model(f"{DEFAULT_MODEL_ID}::None::False"))
+        self.assertIsNone(get_cached_model(f"{DEFAULT_MODEL_ID}::None::True"))
 
         # Inject fake loaded model into cache
         mock_tok = MagicMock()
         mock_mod = MagicMock()
-        cache_key = f"{DEFAULT_MODEL_ID}::None::False"
+        cache_key = f"{DEFAULT_MODEL_ID}::None::True"
 
         from ai_text_analyzer import _MODEL_CACHE, _CACHE_LOCK
         with _CACHE_LOCK:
@@ -373,6 +373,88 @@ class TestModelCachingAndReuse(unittest.TestCase):
 
         clear_model_cache()
         self.assertIsNone(get_cached_model(cache_key))
+
+    def test_default_local_files_only_is_true_and_download_opt_in_toggles_it(self):
+        """Model loading defaults to local_files_only=True and enables Hub download only on opt-in."""
+        seen_calls = []
+
+        def fake_loader(**kwargs):
+            seen_calls.append(kwargs)
+            return None, None, MODEL_STATUS_UNAVAILABLE, "Local model missing."
+
+        res_default = analyze_email_text("Verify account", config={"model_loader": fake_loader})
+        self.assertEqual(len(seen_calls), 1)
+        self.assertTrue(seen_calls[0]["local_files_only"])
+        self.assertTrue(res_default["model_metadata"]["local_files_only"])
+        self.assertFalse(res_default["model_metadata"]["download_authorized"])
+        self.assertEqual(res_default["analysis_status"], STATUS_UNAVAILABLE)
+        self.assertEqual(res_default["classification"]["semantic_verdict"], VERDICT_UNKNOWN)
+        self.assertEqual(res_default["risk_indication"], "inconclusive")
+
+        res_opt_in = analyze_email_text(
+            "Verify account",
+            config={"model_loader": fake_loader, "allow_model_download": True},
+        )
+        self.assertEqual(len(seen_calls), 2)
+        self.assertFalse(seen_calls[1]["local_files_only"])
+        self.assertFalse(res_opt_in["model_metadata"]["local_files_only"])
+        self.assertTrue(res_opt_in["model_metadata"]["download_authorized"])
+
+    def test_missing_local_model_loader_calls_transformers_with_local_files_only_true(self):
+        """Direct load_model_and_tokenizer defaults to local_files_only=True and returns unavailable on OSError."""
+        clear_model_cache()
+        with patch("transformers.AutoTokenizer.from_pretrained", side_effect=OSError("Not in local cache")) as mock_tok, \
+             patch("transformers.AutoModelForSequenceClassification.from_pretrained") as mock_mod:
+            tok, mod, status, err = load_model_and_tokenizer(DEFAULT_MODEL_ID)
+
+        self.assertIsNone(tok)
+        self.assertIsNone(mod)
+        self.assertEqual(status, MODEL_STATUS_UNAVAILABLE)
+        self.assertIn("disabled by default", err)
+        self.assertTrue(mock_tok.call_args.kwargs["local_files_only"])
+        mock_mod.assert_not_called()
+
+    def test_subject_only_html_only_and_attachments_excluded(self):
+        """Subject-only and HTML-only parsed emails reach classifier cleanly without attachment payloads."""
+        captured = []
+
+        def capture_classifier(text):
+            captured.append(text)
+            return {
+                "predicted_index": 1,
+                "raw_label": "LABEL_1",
+                "confidence": 0.91,
+                "probabilities": {"LABEL_0": 0.09, "LABEL_1": 0.91},
+                "is_truncated": False,
+            }
+
+        subject_only_email = {
+            "email_metadata": {"subject": "URGENT Wire Transfer Needed"},
+            "body": {"plain_text": None, "html": None},
+            "attachments": [{"filename": "SECRET_ATTACHMENT_MARKER.exe", "sha256": "deadbeef"}],
+        }
+        res_subj = analyze_email_text(subject_only_email, config={"custom_classifier": capture_classifier})
+        self.assertEqual(res_subj["analysis_status"], STATUS_SUCCESS)
+        self.assertEqual(res_subj["text_extracted"]["text_source"], "subject_only")
+        self.assertIn("URGENT Wire Transfer Needed", captured[0])
+        self.assertNotIn("SECRET_ATTACHMENT_MARKER", captured[0])
+
+        html_only_email = {
+            "email_metadata": {"subject": "Invoice Ready"},
+            "body": {
+                "plain_text": None,
+                "html": "<html><head><style>.x{color:red}</style></head><body><script>evil()</script><p>Click <b>here</b> to confirm.</p></body></html>",
+            },
+            "attachments": [{"filename": "ANOTHER_ATTACHMENT_MARKER.pdf"}],
+        }
+        res_html = analyze_email_text(html_only_email, config={"custom_classifier": capture_classifier})
+        self.assertEqual(res_html["analysis_status"], STATUS_SUCCESS)
+        self.assertEqual(res_html["text_extracted"]["text_source"], "html_stripped")
+        self.assertIn("Subject: Invoice Ready", captured[1])
+        self.assertIn("Click here to confirm.", captured[1])
+        self.assertNotIn("<script>", captured[1])
+        self.assertNotIn("evil()", captured[1])
+        self.assertNotIn("ANOTHER_ATTACHMENT_MARKER", captured[1])
 
 
 class TestIntegrationWithModule1(unittest.TestCase):

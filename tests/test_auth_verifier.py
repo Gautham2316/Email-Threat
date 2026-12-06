@@ -482,23 +482,156 @@ class TestEndToEndIntegration(unittest.TestCase):
 
     def test_integration_with_module1_samples(self):
         # Verify that existing samples work without error
-        for sample_name in ["plain_text.eml", "multipart.eml", "phishing_sample.eml"]:
-            path = os.path.join(os.path.dirname(__file__), "..", "samples", sample_name)
-            with open(path, "rb") as f:
-                raw = f.read()
-            parsed = parse_email_file(path)
+        with patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected live DNS lookup")), \
+             patch("auth_verifier.dkim.get_txt", side_effect=AssertionError("Unexpected live DKIM DNS lookup")):
+            for sample_name in ["plain_text.eml", "multipart.eml", "phishing_sample.eml"]:
+                path = os.path.join(os.path.dirname(__file__), "..", "samples", sample_name)
+                with open(path, "rb") as f:
+                    raw = f.read()
+                parsed = parse_email_file(path)
+                report = verify_authentication(
+                    parsed,
+                    raw,
+                    dkim_dnsfunc=lambda name, timeout=5: None,
+                    dns_txt_func=lambda dom: ([], "none", "NXDOMAIN"),
+                )
+                self.assertIn("overall_result", report)
+                self.assertIn(report["overall_result"], ("pass", "fail", "indeterminate", "not_checked"))
+                self.assertIn("spf", report)
+                self.assertIn("dkim", report)
+                self.assertIn("dmarc", report)
+                self.assertIn("observed_evidence", report)
+
+    def test_default_offline_mode_disables_all_live_dns_lookups(self):
+        """By default (allow_live_dns=False), SPF, DKIM, and DMARC never query live DNS."""
+        with patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Live TXT DNS should not run")), \
+             patch("auth_verifier.dkim.get_txt", side_effect=AssertionError("Live DKIM DNS should not run")):
+            report = verify_authentication(self.parsed, self.raw_bytes)
+
+        self.assertEqual(report["overall_result"], "not_checked")
+        self.assertEqual(report["spf"]["independent_result"], "not_checked")
+        self.assertEqual(report["spf"]["dns_policy"]["lookup_result"], "not_checked")
+        self.assertFalse(report["spf"]["dns_policy"]["dns_lookup_performed"])
+        self.assertEqual(report["dkim"]["overall_result"], "not_checked")
+        self.assertFalse(report["dkim"]["signatures"][0]["public_key_retrieved"])
+        self.assertFalse(report["dkim"]["signatures"][0]["dns_lookup_performed"])
+        self.assertEqual(report["dmarc"]["result"], "not_checked")
+        self.assertEqual(report["dmarc"]["dns_lookup"]["lookup_result"], "not_checked")
+        self.assertFalse(report["dmarc"]["dns_lookup"]["dns_lookup_performed"])
+        dns_auth = report["dns_authorization"]
+        self.assertFalse(dns_auth["allow_live_dns"])
+        self.assertFalse(dns_auth["spf_dns_performed"])
+        self.assertFalse(dns_auth["dkim_dns_performed"])
+        self.assertFalse(dns_auth["dmarc_dns_performed"])
+        self.assertEqual(dns_auth["status"], "disabled_local_only")
+
+    def test_explicit_live_dns_opt_in_executes_dns_queries(self):
+        """When allow_live_dns=True, DNS-backed SPF/DMARC/DKIM lookup paths run (mocked here)."""
+        class _FakeRData:
+            def __init__(self, txt: str):
+                self.strings = [txt.encode("utf-8")]
+
+        def fake_resolve(domain, rtype, **kwargs):
+            if domain == "_dmarc.example.com":
+                return [_FakeRData("v=DMARC1; p=reject")]
+            if domain == "example.com":
+                return [_FakeRData("v=spf1 -all")]
+            import dns.resolver
+            raise dns.resolver.NXDOMAIN()
+
+        parsed_with_rp = {
+            **self.parsed,
+            "email_metadata": {
+                **(self.parsed.get("email_metadata") or {}),
+                "return_path": "<bounce@example.com>",
+            },
+        }
+        with patch("auth_verifier.dns.resolver.resolve", side_effect=fake_resolve), \
+             patch("auth_verifier.dkim.get_txt", side_effect=_mock_dkim_dns):
+            report = verify_authentication(parsed_with_rp, self.raw_bytes, allow_live_dns=True)
+
+        self.assertEqual(report["overall_result"], "pass")
+        self.assertEqual(report["dkim"]["overall_result"], "pass")
+        self.assertEqual(report["dmarc"]["result"], "pass")
+        self.assertEqual(report["spf"]["dns_policy"]["lookup_result"], "retrieved")
+        self.assertEqual(report["spf"]["dns_policy"]["raw_record"], "v=spf1 -all")
+        self.assertEqual(report["spf"]["independent_result"], "not_checked")
+        dns_auth = report["dns_authorization"]
+        self.assertTrue(dns_auth["allow_live_dns"])
+        self.assertTrue(dns_auth["spf_dns_performed"])
+        self.assertTrue(dns_auth["dkim_dns_performed"])
+        self.assertTrue(dns_auth["dmarc_dns_performed"])
+        self.assertEqual(dns_auth["status"], "live_dns_enabled")
+
+    def test_dkim_not_checked_keeps_dmarc_alignment_not_checked(self):
+        """When DKIM is not_checked (including mixed custom TXT resolver + no DKIM resolver), alignment stays not_checked."""
+        from auth_verifier import _check_dkim_alignment
+
+        aln = _check_dkim_alignment(
+            {"overall_result": "not_checked", "signatures": [{"result": "not_checked", "domain": "example.com"}]},
+            "example.com",
+            "r",
+        )
+        self.assertEqual(aln["result"], "not_checked")
+        self.assertIn("not_checked", aln["reason"])
+
+        def custom_txt(dom):
+            if dom == "_dmarc.example.com":
+                return ["v=DMARC1; p=reject; adkim=r"], "retrieved", None
+            return [], "none", "NXDOMAIN"
+
+        with patch("auth_verifier.dkim.get_txt", side_effect=AssertionError("Live DKIM DNS should not run")):
             report = verify_authentication(
-                parsed,
-                raw,
-                dkim_dnsfunc=lambda name, timeout=5: None,
-                dns_txt_func=lambda dom: ([], "none", "NXDOMAIN"),
+                self.parsed,
+                self.raw_bytes,
+                allow_live_dns=False,
+                dns_txt_func=custom_txt,
             )
-            self.assertIn("overall_result", report)
-            self.assertIn(report["overall_result"], ("pass", "fail", "indeterminate", "not_checked"))
-            self.assertIn("spf", report)
-            self.assertIn("dkim", report)
-            self.assertIn("dmarc", report)
-            self.assertIn("observed_evidence", report)
+
+        self.assertEqual(report["dkim"]["overall_result"], "not_checked")
+        self.assertEqual(report["dmarc"]["alignment"]["dkim"]["result"], "not_checked")
+        self.assertEqual(report["dmarc"]["result"], "indeterminate")
+
+    def test_dkim_verified_aligned_and_misaligned_and_custom_resolvers(self):
+        """DKIM alignment returns pass/fail accurately when verified and preserves custom resolver behavior."""
+        from auth_verifier import _check_dkim_alignment
+
+        aligned_relaxed = _check_dkim_alignment(
+            {"overall_result": "pass", "signatures": [{"result": "pass", "domain": "mail.example.com"}]},
+            "example.com",
+            "r",
+        )
+        self.assertEqual(aligned_relaxed["result"], "pass")
+
+        aligned_strict = _check_dkim_alignment(
+            {"overall_result": "pass", "signatures": [{"result": "pass", "domain": "example.com"}]},
+            "example.com",
+            "s",
+        )
+        self.assertEqual(aligned_strict["result"], "pass")
+
+        misaligned = _check_dkim_alignment(
+            {"overall_result": "pass", "signatures": [{"result": "pass", "domain": "other.org"}]},
+            "example.com",
+            "r",
+        )
+        self.assertEqual(misaligned["result"], "fail")
+
+        # Existing custom resolver configuration with misaligned From domain preserves fail alignment
+        tampered_from = {
+            **self.parsed,
+            "email_metadata": {**(self.parsed.get("email_metadata") or {}), "from": "Alice <alice@other.org>"},
+        }
+        report = verify_authentication(
+            tampered_from,
+            self.raw_bytes,
+            dkim_dnsfunc=_mock_dkim_dns,
+            dns_txt_func=lambda dom: (["v=DMARC1; p=reject"], "retrieved", None) if dom == "_dmarc.other.org" else ([], "none", "NXDOMAIN"),
+        )
+        self.assertEqual(report["dkim"]["overall_result"], "pass")
+        self.assertEqual(report["dmarc"]["alignment"]["dkim"]["result"], "fail")
+        self.assertEqual(report["dmarc"]["result"], "indeterminate")
+        self.assertEqual(report["dns_authorization"]["status"], "offline_custom_resolver")
 
 
 if __name__ == "__main__":

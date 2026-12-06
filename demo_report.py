@@ -62,7 +62,7 @@ def run_demonstration(
             raw_bytes = f.read()
     if raw_bytes:
         parsed_email["raw_bytes"] = raw_bytes
-    auth_result = verify_authentication(parsed_email, raw_bytes=raw_bytes)
+    auth_result = verify_authentication(parsed_email, raw_bytes=raw_bytes, allow_live_dns=False)
     print(f"  * SPF Independent   : {auth_result.get('spf', {}).get('independent_result', 'not_checked')}")
     print(f"  * DKIM Status       : {auth_result.get('dkim', {}).get('overall_result', 'none')}")
     print(f"  * DMARC Result      : {auth_result.get('dmarc', {}).get('result', 'none')}")
@@ -80,8 +80,7 @@ def run_demonstration(
     print(f"  * Anomalies Flagged : {'YES' if anomalies_flag else 'NO'}")
 
     print("\n[Step 5/7] Executing AI Phishing & Scam Intent Analysis ...")
-    body_text = parsed_email.get("body", {}).get("plain_text") or parsed_email.get("body_text", "")
-    ai_result = analyze_email_text(body_text)
+    ai_result = analyze_email_text(parsed_email)
     ai_verdict = ai_result.get("classification", {}).get("semantic_verdict") or ai_result.get("verdict")
     ai_conf = ai_result.get("classification", {}).get("confidence") or ai_result.get("confidence")
     print(f"  * AI Verdict        : {ai_verdict}")

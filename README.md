@@ -21,17 +21,22 @@ This platform analyses suspicious emails and provides:
 ## Module 1 — Email Ingestion and Parsing Engine (Complete)
 
 Accepts a `.eml` file and extracts its full contents into a structured
-Python dictionary ready for consumption by future modules.
+Python dictionary ready for consumption by downstream modules.
 
-### Prerequisites
+### Setup & Virtual Environment (PowerShell)
 
-- Python 3.10 or newer (tested on Python 3.14.2)
-- No external packages are required for Module 1
+- Python 3.10 or newer (tested locally on Python 3.14.2; CI verified on Python 3.12)
+- Module 1 uses standard library packages only; full platform dependencies (Modules 2–8) are listed in `requirements.txt`.
 
-Verify your Python version:
+Create and activate a project virtual environment, then install dependencies:
 ```powershell
 python --version
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
+
+> **Optional Offline GeoIP:** To enable offline country/region/city lookups in Module 4, install `geoip2>=4.8.0` and provide a local MaxMind GeoLite2 City `.mmdb` file path in configuration or the dashboard sidebar.
 
 ---
 
@@ -41,32 +46,40 @@ python --version
 Email-Threat/
 ├── src/
 │   ├── __init__.py            ← Package entrypoint exporting public APIs
-│   ├── email_parser.py        ← Module 1: Email parser & extractor
+│   ├── email_parser.py        ← Module 1: Email parser & attachment extractor
 │   ├── auth_verifier.py       ← Module 2: SPF, DKIM, DMARC verifier
 │   ├── url_analyzer.py        ← Module 3: URL threat analysis engine
 │   ├── routing_analyzer.py    ← Module 4: Routing & GeoIP engine
 │   ├── ai_text_analyzer.py    ← Module 5: AI phishing & scam-text classifier
-│   ├── risk_scorer.py         ← Module 6: Evidence-based email risk scoring engine
+│   ├── bec_analyzer.py        ← Phase 4B: Offline BEC & social-engineering engine
+│   ├── risk_scorer.py         ← Module 6: Evidence-based five-pillar risk scorer
 │   ├── report_generator.py    ← Module 7: PDF forensic intelligence report generator
 │   └── dashboard_pipeline.py  ← Module 8: Pipeline orchestrator for interactive UI
 ├── tests/
 │   ├── __init__.py
-│   ├── test_email_parser.py   ← Module 1 tests (61 tests)
-│   ├── test_auth_verifier.py  ← Module 2 tests (38 tests)
-│   ├── test_url_analyzer.py   ← Module 3 tests (49 tests)
-│   ├── test_routing_analyzer.py ← Module 4 tests (37 tests)
-│   ├── test_ai_text_analyzer.py ← Module 5 tests (26 tests)
-│   ├── test_risk_scorer.py    ← Module 6 tests (32 tests)
-│   ├── test_report_generator.py ← Module 7 tests (19 tests)
-│   ├── test_dashboard_pipeline.py ← Module 8 tests: Pipeline orchestrator (12 tests)
-│   └── test_dashboard_ui.py   ← Module 8 tests: UI & PDF export integration (5 tests)
+│   ├── test_email_parser.py   ← Module 1 tests
+│   ├── test_auth_verifier.py  ← Module 2 tests
+│   ├── test_url_analyzer.py   ← Module 3 tests
+│   ├── test_routing_analyzer.py ← Module 4 tests
+│   ├── test_ai_text_analyzer.py ← Module 5 tests
+│   ├── test_bec_analyzer.py   ← Phase 4B: BEC detection & corroboration tests
+│   ├── test_risk_scorer.py    ← Module 6 tests
+│   ├── test_report_generator.py ← Module 7 tests
+│   ├── test_dashboard_pipeline.py ← Module 8 tests: Pipeline orchestrator
+│   └── test_dashboard_ui.py   ← Module 8 tests: UI & PDF export integration
+├── docs/
+│   └── PS26106_COMPLIANCE.md  ← Requirement traceability & audit boundary record
+├── scripts/
+│   └── verify.ps1             ← Offline test + Git whitespace/status verification script
 ├── samples/
 │   ├── plain_text.eml         ← Synthetic plain-text sample
 │   ├── multipart.eml          ← Synthetic multipart (text + HTML) sample
 │   ├── phishing_sample.eml    ← Synthetic phishing-style sample
-│   └── dkim_signed.eml        ← Synthetic DKIM-signed sample
+│   ├── dkim_signed.eml        ← Synthetic DKIM-signed sample
+│   ├── bec_gift_card_demo.eml ← Synthetic executive gift-card BEC demo fixture
+│   └── attachment_mismatch_demo.eml ← Synthetic benign payload .js MIME-mismatch demo fixture
 ├── reports/                   ← Generated PDF forensic investigation reports
-├── demo_report.py             ← Module 7 runnable end-to-end PDF report demonstration
+├── demo_report.py             ← Module 7 runnable CLI PDF demonstration
 ├── app.py                     ← Module 8 Streamlit forensic intelligence dashboard
 ├── requirements.txt
 ├── README.md
@@ -177,25 +190,25 @@ OK
 
 ## Module 2 — SPF, DKIM and DMARC Authentication Verification (Complete)
 
-Performs rigorous email authentication analysis implementing a **Three-Layer Evidence Model**:
+Performs rigorous email authentication analysis implementing a **Three-Layer Evidence Model** with **local-first hybrid DNS control (`allow_live_dns=False` by default)**:
 1. **Layer 1: Observed Evidence (Untrusted)** — Preserves raw header claims (`Received-SPF`, `Authentication-Results`, `Return-Path`) exactly as recorded by original receiving systems without treating them as verified facts.
-2. **Layer 2: Independently Verified Checks**:
-   - **DKIM**: Cryptographic signature verification using `dkimpy` against the email's original, un-decoded bytes and DNS public keys. Every signature is verified independently.
-   - **SPF**: DNS TXT record retrieval only. Explicitly documents that SPF mechanism evaluation (`include`, `redirect`, `ip4`, `mx`, etc.) cannot be performed on uploaded `.eml` files without a delivery-time connecting IP. `independent_result` is always `not_checked`.
-   - **DMARC**: RFC 7489 DNS policy lookup, structural tag-value parsing, Public Suffix List (PSL)-aware organizational domain alignment via `tldextract`, and fallback to organizational domain if a subdomain publishes no policy.
-3. **Layer 3: Derived Conclusions**: Clear policy verdicts (`pass`, `indeterminate`, `none`, `temperror`, `permerror`). Because SPF cannot be independently evaluated from an uploaded file, DMARC never emits `fail` (failure of both SPF and DKIM is required to declare DMARC failure).
+2. **Layer 2: Independently Verified Checks (Opt-In DNS)**:
+   - **DKIM**: Cryptographic signature verification using `dkimpy` against the email's original, un-decoded bytes. When `allow_live_dns=False` (default), public-key DNS retrieval is skipped (`not_checked`) unless an offline resolver/fixture is provided.
+   - **SPF**: DNS TXT record retrieval only when `allow_live_dns=True` (otherwise `not_checked`). Explicitly documents that SPF mechanism evaluation (`include`, `redirect`, `ip4`, `mx`, etc.) cannot be performed on uploaded `.eml` files without a delivery-time connecting IP. `independent_result` is always `not_checked`.
+   - **DMARC**: RFC 7489 DNS policy lookup (only when `allow_live_dns=True`, otherwise `not_checked`), structural tag-value parsing, Public Suffix List (PSL)-aware organizational domain alignment via `tldextract` (bundled offline snapshot), and fallback to organizational domain if a subdomain publishes no policy.
+3. **Layer 3: Derived Conclusions**: Clear policy verdicts (`not_checked`, `pass`, `indeterminate`, `none`, `temperror`, `permerror`). Because SPF cannot be independently evaluated from an uploaded file, DMARC never emits `fail` (failure of both SPF and DKIM is required to declare DMARC failure).
 
 ### Dependencies
 
 ```
-dnspython>=2.9.0
+dnspython>=2.6.0
 dkimpy>=1.1.8
-tldextract>=5.4.0
+tldextract>=5.1.0
 ```
 
-Install via:
+Install via the project virtual environment:
 ```powershell
-pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 ---
@@ -226,26 +239,28 @@ print('DMARC Result   :', report['dmarc']['result'])
 
 ---
 
-### Running the Test Suite (All 211 Tests)
+### Running Individual Module Test Suites
+
+All tests run locally and offline by default (`allow_live_dns=False`, `local_files_only=True`):
 
 ```powershell
-# Run all 211 automated tests across Modules 1, 2, 3, 4, and 5
-python -m unittest discover -s tests -v
+# Run the complete offline test suite across all modules
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
-# Run only Module 5 AI text classification tests (26 tests)
-python -m unittest tests.test_ai_text_analyzer -v
+# Run only Module 5 AI text classification tests
+.\.venv\Scripts\python.exe -m unittest tests.test_ai_text_analyzer -v
 
-# Run only Module 4 routing and geolocation tests (37 tests)
-python -m unittest tests.test_routing_analyzer -v
+# Run only Module 4 routing and geolocation tests
+.\.venv\Scripts\python.exe -m unittest tests.test_routing_analyzer -v
 
-# Run only Module 3 URL analysis tests (49 tests)
-python -m unittest tests.test_url_analyzer -v
+# Run only Module 3 URL analysis tests
+.\.venv\Scripts\python.exe -m unittest tests.test_url_analyzer -v
 
-# Run only Module 2 authentication tests (38 tests)
-python -m unittest tests.test_auth_verifier -v
+# Run only Module 2 authentication tests
+.\.venv\Scripts\python.exe -m unittest tests.test_auth_verifier -v
 
-# Run only Module 1 parser tests (61 tests)
-python -m unittest tests.test_email_parser -v
+# Run only Module 1 parser tests
+.\.venv\Scripts\python.exe -m unittest tests.test_email_parser -v
 ```
 
 ---
@@ -412,9 +427,10 @@ Performs deep textual classification of email subject lines and body text using 
    - Preserves raw model output (`predicted_index`, `raw_label`, `confidence`, `probabilities` dictionary) completely separate from semantic interpretation.
 4. **Calibrated Confidence Disclaimer**:
    - Explicitly notes that model softmax confidence represents statistical training distribution probability, **not** a calibrated probability of real-world maliciousness.
-5. **Graceful Degradation & Zero Network Invariant**:
-   - In ordinary environments without `torch` and `transformers` installed, the engine reports `analysis_status = "unavailable"` with a descriptive reason. It **never** fabricates fake heuristic outputs to mimic AI.
-   - All automated unit tests run completely offline with mocked inference and zero live network or model downloading.
+5. **Graceful Degradation & Local-Only Default**:
+   - Model loading defaults to `local_files_only=True` (`allow_model_download=False`), so Weights are loaded strictly from local cache without contacting Hugging Face Hub unless explicitly authorized per session.
+   - In environments without `torch`/`transformers` installed or without cached weights, the engine reports `analysis_status = "unavailable"` and `semantic_verdict = "unknown"` without fabricating predictions.
+   - All automated unit tests run completely offline without downloading models.
 6. **Thread-Safe In-Memory Caching**:
    - Prevents expensive re-loading of model weights on every email via a thread-safe singleton cache (`_MODEL_CACHE`) with an explicit cache clearing utility (`clear_model_cache()`).
 
@@ -482,29 +498,37 @@ print('Body Preview         :', report['text_extracted']['body_preview'][:80])
 
 Synthesizes, cross-correlates, and aggregates forensic findings across Modules 1 through 5 into a unified, explainable, bounded email threat assessment.
 
-### Four-Pillar Evidence Architecture
+### Five-Pillar Evidence Architecture
 
 | Pillar | Focus | Maximum Weight Budget | Key Indicators Evaluated |
 |---|---|---|---|
 | **Pillar 1: Identity & Authentication** | Modules 1 & 2 | **35 points** | Display-name brand impersonation, Return-Path domain mismatch, DKIM signature failure, DMARC policy failure, and sender spoofing. |
 | **Pillar 2: URL & Link Threat Heuristics** | Module 3 | **35 points** | Subdomain brand deception, credential authority embedding, dangerous URI schemes (`javascript:`, `data:`), executable downloads (`.exe`, `.scr`), path traversal, homoglyphs, and high-abuse TLDs. Includes diminishing returns for repeated indicators. |
-| **Pillar 3: AI Textual Phishing Intent** | Module 5 | **25 points** | Deep semantic classification via `aamoshdahal/email-phishing-distilbert-finetuned` weighted by softmax confidence. Evaluated with honest statistical caveats. |
+| **Pillar 3: AI Textual Phishing Intent** | Module 5 | **25 points** | Deep semantic classification via `aamoshdahal/email-phishing-distilbert-finetuned` evaluating subject + body (with HTML fallback) weighted by softmax confidence, paired with statistical caveats. |
 | **Pillar 4: Transport & Routing Anomalies** | Module 4 | **15 points** | Relay hops, loop conditions, and chronological order inconsistencies. Public/foreign IPs are strictly neutral (0 points). |
+| **Pillar 5: Attachment Threats & Payloads** | Module 1 → 6 | **35 points** | Metadata-only checks: executable/script/macro extensions flagged via filename-extension and MIME rules, double-extension deception, MIME mismatches, and decoding defects (payload contents are not inspected, executed, or antivirus-scanned). |
 
 ### Core Scoring Formula & Principles
 
 1. **Strict Range Bounding**:
    $$\text{Final Risk Score} \in [0, 100]$$
 2. **Correlated Evidence Dampening**:
-   Multiple occurrences of the same underlying threat indicator (e.g., 5 identical bit.ly shorteners) are scaled with diminishing returns ($1.0\times$ for the 1st, $+0.3\times$ for the 2nd, $+0.2\times$ for subsequent) and capped at the pillar's budget ceiling.
+   Multiple occurrences of the same underlying indicator class are scaled using `DIMINISHING_RETURNS_SCALE = (1.0, 1.3, 1.5)` ($1.0\times$ for the 1st occurrence, $1.3\times$ cumulative [$+0.3\times$] for the 2nd, and capped at $1.5\times$ cumulative [$+0.2\times$ beyond the 2nd] for 3 or more occurrences), then capped at the pillar's budget ceiling.
 3. **Single-Signal Safeguard**:
    An isolated low-severity heuristic indicator (such as an unfamiliar TLD or single shortened link alone) is capped at a maximum score of 25 (Low risk) to prevent false positives without independent corroboration.
 4. **Cross-Vector Synergy Bonus**:
    When multiple independent pillars simultaneously detect significant threats ($\ge 15$ points each, such as identity spoofing + phishing URL + AI phishing intent), a synergy bonus of $+10$ points is applied to reflect cross-vector coordination.
-5. **Positive Signal Mitigations**:
-   Cryptographic authentications (DKIM pass, DMARC pass, benign AI classification, clean verified URLs) mitigate risk scores by up to $-28$ points. Mitigations are automatically disabled if an active critical payload (`.exe`, `.scr`, dangerous URI scheme) is present.
+5. **Cryptographic Authentication Mitigations vs. Benign Heuristics**:
+   Verified cryptographic authentication passes (`AUTH_DKIM_PASS`, `AUTH_DMARC_PASS`) and non-cryptographic benign heuristic signals (`URL_ALL_CLEAN`, `AI_LEGITIMATE_CONTENT_PREDICTION`) are tracked separately under positive signal mitigations (up to $-28$ total points) so non-cryptographic clean heuristics are never misrepresented as cryptographic proof. Mitigations are automatically disabled if a critical dangerous-extension, dangerous URI scheme, or unmitigatable threat floor is triggered.
 6. **Honest Absence of Evidence**:
    Missing or unverified checks (`not_checked` SPF, absent GeoLite2 database, unavailable AI model, zero URLs, private routing hops) are strictly **0 points (NEUTRAL)** and never penalize the score.
+
+### Orthogonal BEC Behavioral Layer (`src/bec_analyzer.py`)
+
+Alongside the deterministic five-pillar composite score, `src/bec_analyzer.py::analyze_bec_indicators` evaluates nine explainable offline BEC and social-engineering rule families (`BEC_EXEC_TITLE_EXTERNAL_DOMAIN`, `BEC_LOOKALIKE_SENDER_DOMAIN`, `BEC_GIFT_CARD_PURCHASE_SCAM`, `BEC_PAYMENT_DIVERSION_REQUEST`, `BEC_VERIFICATION_BYPASS_PLEA`, `BEC_SECRECY_CONFIDENTIALITY_FRAMING`, `BEC_COERCIVE_URGENCY_PRESSURE`, `BEC_REPLY_TO_DIVERGENCE_CONTEXT`, `BEC_THREAD_PREFIX_SPOOFING`) using independent corroboration and false-positive safeguards.
+- **Zero Composite Score Coupling**: BEC risk (`none`, `low`, `medium`, `high`, `unavailable`) never adds points to the five-pillar 0–100 composite score and never becomes a sixth pillar.
+- **Independent Escalation**: `escalation_recommended` can flag `HIGH` or `MEDIUM` social-engineering risk even when technical five-pillar indicators yield a low composite score.
+- **Explicit Trusted Domains**: Lookalike and executive domain checks accept explicit `trusted_org_domains` configuration only and never infer trusted domains from email recipients (`To`/`Cc`).
 
 ### Risk Level Thresholds
 
@@ -534,7 +558,7 @@ parsed = parse_email_file('samples/phishing_sample.eml')
 # 2. Run analysis modules
 urls = analyze_urls(parsed.get('urls', []))
 routing = analyze_email_routing(parsed.get('received_headers', []))
-ai = analyze_email_text(parsed.get('body', {}).get('plain_text', ''))
+ai = analyze_email_text(parsed)
 
 # 3. Calculate unified risk score
 risk = calculate_email_risk(
@@ -579,17 +603,19 @@ The generated PDF adheres to modern, professional cybersecurity design guideline
 
 ### Report Sections & Forensic Elements
 
-1. **Header & Case Identification**: Case/Reference identifier, RFC 3339 generation timestamp, engine version, and visual Composite Threat Score banner.
-2. **Executive Forensic Summary**: High-level verdict, composite threat score out of 100, and primary threat drivers.
-3. **Email Artifact & Message Metadata**: Subject, From, Return-Path, To, Message-ID, Date, artifact size, and a static file-integrity SHA-256 hash (with an explicit disclaimer that file hashes validate static artifact integrity, not sender identity).
-4. **Four-Pillar Threat Vector Breakdown**: Budget allocation table displaying capped scores, budget caps, uncapped points, cap reductions, and signal counts for all four pillars.
-5. **Sender Authentication Forensics**: Detailed SPF, DKIM, and DMARC status table. Clearly distinguishes verified, failed, not checked, unavailable, and errored states (e.g., SPF `not_checked` is never misrepresented as an authentication failure).
-6. **Suspicious URL & Link Threat Heuristics**: Defanged target links (`hxxp://`), heuristic flags, severity levels, points contributions, and forensic explanations.
-7. **Email Routing & Network Topology Forensics**: Relay hop table with IP scopes (public, private, loopback) and domain claims. Discloses offline mode when MaxMind GeoLite2 database is not installed, guaranteeing zero simulated or fabricated geographic coordinates.
-8. **AI Semantic & Phishing Intent Classification**: Semantic verdict, model name (`aamoshdahal/email-phishing-distilbert-finetuned`), internal softmax confidence, execution status, and a mandatory scientific caveat explaining that model softmax confidence does not equal real-world Bayesian maliciousness probability.
-9. **Mathematically Auditable Evidence Chain**: Complete accounting ledger showing raw points, occurrence counts, multi-occurrence dampening discounts, pillar cap adjustments, and effective score contributions, followed by the explicit mathematical reconciliation trail.
-10. **Forensic Limitations & Incident Response Playbook**: Side-by-side presentation of unverified pipeline items and actionable SOC triage recommendations.
-11. **Extracted Message Body Excerpt**: A safely bounded (default 600–800 chars), monospace snippet clearly labeled as untrusted email content.
+1. **Header & Case Identification**: Unique per-artifact Case/Reference identifier (`CASE-YYYYMMDD-HHMMSS-<SHA8>` or analyst override), RFC 3339 generation timestamp, engine version, and visual Composite Threat Score banner.
+2. **Executive Forensic Summary**: Composite threat verdict, AI semantic confidence box, indicator-discrepancy notice when applicable, and independent **Page 1 BEC Assessment Callout** when BEC risk is `HIGH`, `MEDIUM`, or `UNAVAILABLE`.
+3. **1. Email Artifact & Message Metadata**: Subject, From, Return-Path, To, Message-ID, Date, artifact size, and a static file-integrity SHA-256 hash (explicitly noting hashes validate file integrity, not sender identity).
+4. **2. Five-Pillar Threat Vector Breakdown**: Budget allocation table displaying capped scores, budget caps (`35/35/25/15/35`), pre-cap dampened points, cap reductions, and signal counts for all five pillars.
+5. **3. Sender Authentication Forensics**: Detailed SPF, DKIM, DMARC, display-name impersonation, Return-Path, and Reply-To header divergence status table (`dns_policy.raw_record` when retrieved, `not_checked` when live DNS is disabled, and explicit distinction between passive policy lookup and delivery-time SPF validation).
+6. **4. Suspicious URL & Link Threat Heuristics & Normalization**: Defanged target links (`hxxp://`), heuristic flags, severity levels, standalone vs. normalized pillar reconciliation, and `not_checked` external threat intelligence notice.
+7. **4B. File Attachment Evidence & Forensic Heuristics**: Metadata-only attachment table (filename, sanitized name, declared MIME type, payload size, SHA-256 digest, extension audit, double-extension check, MIME consistency, decoding integrity) with explicit non-execution and non-AV caveats.
+8. **5. Email Routing & Network Topology Forensics**: Relay hop table with RFC IP scopes (public, RFC 1918 private, documentation, loopback), trust labels, and `unique_ips` GeoIP status (`not_checked` when offline/unconfigured, zero simulated coordinates).
+9. **6. AI Semantic & Phishing Intent Classification**: Semantic verdict, model architecture, internal softmax confidence, execution status, and mandatory uncalibrated-probability caveat.
+10. **6B. Business Email Compromise (BEC) Analysis**: Independent behavioral assessment explicitly scoped outside the composite score, detailing status, risk level, escalation recommendation, detected patterns, triggered rules, corroborated evidence groups, domain-level identity observations, contextual modifiers, limitations, and redacted `local@domain` email PII (`[redacted]@domain`). Reports `UNAVAILABLE` or `NOT PROVIDED / UNAVAILABLE` cleanly without implying safety.
+11. **7. Evidence Ledger & Reconciliation Status**: Complete accounting ledger showing raw points, occurrence counts, multi-occurrence dampening adjustments, pillar cap adjustments, and mathematical audit trail.
+12. **8. Forensic Limitations & Incident Response Playbook**: Unverified checks and actionable SOC triage steps.
+13. **9. Extracted Message Body Excerpt (Inert Text Snippet)**: Safely bounded monospace excerpt clearly labeled as untrusted email content.
 
 ### Privacy & Anti-Tampering Safeguards
 
@@ -699,49 +725,71 @@ result = generate_forensic_pdf(
 
 ## Module 8 — Interactive Forensic Intelligence Web Dashboard (Complete)
 
-Provides a lightweight, offline-first local Streamlit web application (`app.py`) for investigating suspicious email files interactively.
+Provides a lightweight, local-first hybrid Streamlit web application (`app.py`) for manual, on-demand investigation of uploaded `.eml` files (not a real-time mail gateway).
 
 ### Key Features
-1. **Artifact Ingestion**: Drag-and-drop `.eml` file upload (up to 25 MB) and quick sample buttons (`phishing_sample.eml`, `dkim_signed.eml`, `multipart.eml`, `plain_text.eml`).
-2. **Safe Pre-Analysis Preview**: Sanitizes untrusted body text and neutralizes active links (`hxxps://`) without rendering HTML or JavaScript.
-3. **Four-Pillar Threat Scoreboard**: Displays 0–100 risk score, risk level badge, and four pillar vectors with `Pre-Cap (Dampened)` points and budget capping reductions.
-4. **Interactive Forensic Tabs**:
-   - **Authentication**: Honest SPF `not_checked` context, DKIM cryptographic results, and DMARC alignment.
-   - **URL Heuristics**: Defanged URL table, hostname extraction, and lexical threat indicators.
-   - **Routing & Infrastructure**: Hop-by-hop transmission trace, IP classifications (Public / RFC 1918), and GeoIP status.
-   - **AI NLP Intent**: DistilBERT intent verdict, model architecture telemetry, and epistemic confidence caveats.
-   - **Evidence Ledger**: Scored indicator breakdown with dual-pathway mathematical audit trail.
-   - **Recommendations & Limitations**: Actionable incident response playbooks and missing evidence categories.
-5. **PDF Report Export**: One-click generation and instant download of verified `%PDF-` forensic investigation reports directly from the active payload.
+1. **Artifact Ingestion**: Drag-and-drop `.eml` file upload (up to 25 MB) and quick sample buttons (`phishing_sample.eml`, `plain_text.eml`, `dkim_signed.eml`, `multipart.eml`). Upload `samples/bec_gift_card_demo.eml` and `samples/attachment_mismatch_demo.eml` via the file uploader to demonstrate BEC escalation and attachment metadata mismatch analysis.
+2. **Optional Per-Session Configuration (Sidebar)**:
+   - **Live DNS Lookups (`OFF` by default)**: Explicit per-session opt-in for `SPF`/`DMARC`/`DKIM` TXT queries.
+   - **Hugging Face Model Downloads (`OFF` by default)**: Uses `local_files_only=True` unless explicitly enabled per session (or run offline with `HF_HUB_OFFLINE=1`).
+   - **Trusted Mail Server Hostnames**: Optional comma-separated hostnames defining the `Received` hop trust boundary.
+   - **BEC Trusted Organization Domains**: Optional comma-separated organizational domains (for example, `acme.example` when testing `samples/bec_gift_card_demo.eml`); never inferred from `To`/`Cc` recipients.
+   - **Offline GeoLite2 Database Path**: Optional local filesystem path to MaxMind GeoLite2 City `.mmdb` (requires optional `geoip2`; zero automatic downloads).
+3. **Safe Pre-Analysis Preview**: Sanitizes untrusted body text and neutralizes active links (`hxxps://`) without rendering HTML or JavaScript.
+4. **Five-Pillar Threat Scoreboard & Orthogonal BEC Strip**: Displays 0–100 composite score, risk level badge, score equation, all five pillar vectors, AI vs. composite discrepancy notice, and an independent BEC escalation/unavailable banner when BEC triggers `HIGH`/`MEDIUM` or `unavailable`.
+5. **Interactive Forensic Tabs (8 Views)**:
+   - **Authentication & Identity**: DNS authorization status, honest SPF `not_checked` context, DKIM cryptographic results, and DMARC alignment.
+   - **Business Email Compromise (BEC)**: Independent behavioral risk level, escalation recommendation, detected patterns, triggered rules with bounded explanations, corroborated evidence groups, domain-only identity observations, behavioral modifiers, masked PII (`[redacted]@domain`), HTML-escaped rendering, and non-additive disclosure.
+   - **URL Threat Analysis**: Defanged URL table (`original_url`), hostname extraction, `threat_intel` (`not_checked`), and lexical threat indicators.
+   - **Attachment Forensics**: Metadata-only attachment table (filename, sanitized name, extension, MIME type, size, SHA-256, dangerous/double extension, MIME mismatch, decoding defects) with explicit non-execution and non-AV caveats.
+   - **Email Routing & IP Trace**: Hop-by-hop transmission trace, trust boundaries, extracted IP classifications, and `unique_ips` offline GeoIP status.
+   - **AI Phishing Classification**: DistilBERT intent verdict (evaluating Subject + body/HTML), model architecture telemetry (`device`, `local_files_only`), and epistemic confidence caveats.
+   - **Evidence Ledger & Audit Trail**: Scored indicator breakdown with dual-pathway mathematical audit trail.
+   - **Recommendations & Limitations**: Actionable incident response playbooks and missing evidence (`field` / `reason`).
+6. **PDF Report Export**: One-click generation and instant download of verified `%PDF-` forensic investigation reports (`bec_data` included automatically when exported from the dashboard).
 
 ### Launching the Dashboard
 
-Open PowerShell in the project directory and run:
+Open PowerShell in the project root and run:
 
 ```powershell
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-The application will launch locally at `http://localhost:8501`.
+The application launches locally at `http://localhost:8501`. For completely offline environments with pre-cached DistilBERT weights, set `$env:HF_HUB_OFFLINE="1"` prior to launch (or leave the sidebar Hugging Face download toggle unchecked).
 
 ---
 
-### Running the Full Test Suite
+### Running the Full Test Suite & Verification Script
 
-To run all 279 tests across all 8 platform modules:
+To execute all `455` offline-isolated tests across Modules 1–8 and Phase 4B BEC:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
-**Test Breakdown by Module:**
-- `tests/test_email_parser.py`: 61 tests (Module 1)
-- `tests/test_auth_verifier.py`: 38 tests (Module 2)
-- `tests/test_url_analyzer.py`: 49 tests (Module 3)
-- `tests/test_routing_analyzer.py`: 37 tests (Module 4)
-- `tests/test_ai_text_analyzer.py`: 26 tests (Module 5)
-- `tests/test_risk_scorer.py`: 32 tests (Module 6)
-- `tests/test_report_generator.py`: 19 tests (Module 7)
-- `tests/test_dashboard_pipeline.py`: 12 tests (Module 8: Pipeline Orchestrator)
-- `tests/test_dashboard_ui.py`: 5 tests (Module 8: UI & PDF Export Integration)
-- **Total**: **279 passing tests** (Ran with 0 failures).
+Or run the repository verification helper (offline `HF_HUB_OFFLINE=1`, full `unittest` suite, `git diff --check`, and working-tree summary):
+
+```powershell
+.\scripts\verify.ps1
+```
+
+**Test Coverage by Module:**
+- `tests/test_email_parser.py`: Module 1 (Email parser and attachment metadata extraction)
+- `tests/test_auth_verifier.py`: Module 2 (SPF, DKIM, DMARC verification and local-first DNS gating)
+- `tests/test_url_analyzer.py`: Module 3 (Static offline URL threat heuristics)
+- `tests/test_routing_analyzer.py`: Module 4 (Routing trace, trust boundaries, RFC IP scopes, and offline GeoIP)
+- `tests/test_ai_text_analyzer.py`: Module 5 (DistilBERT classification, `local_files_only=True` default, and HTML fallback)
+- `tests/test_bec_analyzer.py`: Phase 4B (Offline 9-rule BEC detection, corroboration, false-positive safeguards, PII redaction)
+- `tests/test_risk_scorer.py`: Module 6 (Five-pillar risk scoring, auth/heuristic mitigation split, and mathematical reconciliation)
+- `tests/test_report_generator.py`: Module 7 (Five-pillar + BEC Section 6B forensic PDF generation and schema alignment)
+- `tests/test_dashboard_pipeline.py`: Module 8 (Pipeline orchestrator, BEC pass-through, opt-in flags, and view-model helpers)
+- `tests/test_dashboard_ui.py`: Module 8 (UI contracts, BEC banners/escaping/PII masking, Case IDs, and PDF export integration)
+- All tests run offline by default with mocked external resolvers and local-only model loading.
+
+### Known Limitations (Current Baseline)
+- **No external threat intelligence, WHOIS, RDAP, MX, ASN, hosting, proxy, VPN, or TOR feeds** (`threat_intel` and GeoIP without a supplied `.mmdb` remain `not_checked`).
+- **Metadata-only attachment analysis**: No antivirus/signature scanning, payload unpacking, or dynamic sandbox execution is performed; clean metadata does not certify file safety.
+- **Static `.eml` authentication limits**: Delivery-time connecting IP is unavailable in static `.eml` files, preventing independent SPF pass/fail verification.
+- **No persistent case database, campaign/graph correlation, geolocation map, or real-time mail-gateway pre-delivery alerting** (manual `.eml` investigation tool).
+- **Official SIH PS26106 portal source wording remains UNVERIFIED** against an external portal artifact; compliance tracking uses the accepted working baseline in `docs/PS26106_COMPLIANCE.md`.

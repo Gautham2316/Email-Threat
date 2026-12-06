@@ -34,6 +34,11 @@ from typing import Any
 
 import tldextract as _tldextract
 
+try:
+    from src.routing_analyzer import classify_ip_address
+except ImportError:
+    from routing_analyzer import classify_ip_address
+
 ANALYZER_VERSION: str = "1.0.0"
 
 # ---------------------------------------------------------------------------
@@ -167,47 +172,29 @@ def defang_url(raw_url: str) -> str:
 
 def _extract_ip_info(hostname: str | None) -> tuple[bool, dict[str, Any] | None]:
     """
-    Determine if a hostname is an IPv4 or IPv6 address literal and extract
-    its classification (public/private/loopback/reserved).
+    Determine if a hostname is an IPv4 or IPv6 address literal and classify its
+    RFC scope using the shared offline routing_analyzer.classify_ip_address helper.
     """
     if not hostname:
         return False, None
 
     clean_host = hostname.strip().strip("[]").strip()
 
-    # Standard IPv4 / IPv6 parsing
-    try:
-        ip_obj = ipaddress.ip_address(clean_host)
-        return True, {
-            "ip": str(ip_obj),
-            "version": ip_obj.version,
-            "is_private": ip_obj.is_private,
-            "is_loopback": ip_obj.is_loopback,
-            "is_reserved": ip_obj.is_reserved,
-            "is_multicast": ip_obj.is_multicast,
-            "is_link_local": ip_obj.is_link_local,
-            "is_global": ip_obj.is_global,
-        }
-    except ValueError:
-        pass
+    # Standard IPv4 / IPv6 parsing via shared authoritative RFC classifier
+    classified = classify_ip_address(clean_host)
+    if classified is not None:
+        return True, classified
 
-    # Check for integer/dword or hex IP representations (e.g., 2130706433 or 0x7f000001)
+    # Check for integer/dword representation (e.g., 2130706433 or 3325256728)
     if clean_host.isdigit():
         try:
             val = int(clean_host)
             if 0 <= val <= 0xFFFFFFFF:
-                ip_obj = ipaddress.IPv4Address(val)
-                return True, {
-                    "ip": str(ip_obj),
-                    "version": 4,
-                    "is_private": ip_obj.is_private,
-                    "is_loopback": ip_obj.is_loopback,
-                    "is_reserved": ip_obj.is_reserved,
-                    "is_multicast": ip_obj.is_multicast,
-                    "is_link_local": ip_obj.is_link_local,
-                    "is_global": ip_obj.is_global,
-                    "obfuscated_integer": val,
-                }
+                ip_str = str(ipaddress.IPv4Address(val))
+                classified_int = classify_ip_address(ip_str)
+                if classified_int is not None:
+                    classified_int["obfuscated_integer"] = val
+                    return True, classified_int
         except Exception:
             pass
 
@@ -495,26 +482,60 @@ def _analyze_single_url(
     # Normalized URL (with credentials masked)
     normalized_url = _sanitize_normalized_url(raw_scheme, raw_netloc, raw_path, raw_query, raw_fragment)
 
-    # 3. IP address literal detection & classification
+    # 3. IP address literal detection & shared RFC scope classification
     is_ip_literal, ip_info = _extract_ip_info(hostname)
     if is_ip_literal and ip_info:
-        if ip_info.get("is_global"):
+        ip_addr = str(ip_info.get("ip", ""))
+        ip_scope = str(ip_info.get("ip_type_label") or "").lower()
+        if ip_scope == "public" and ip_info.get("is_global"):
             indicators.append({
                 "id": "IP_HOST_GLOBAL",
                 "title": "Global IP Address Hostname",
-                "description": "Hostname is a raw public IPv4/IPv6 literal rather than a registered domain name.",
+                "description": (
+                    f"Hostname is a globally routable public IP literal ({ip_addr}; classification: public) "
+                    "rather than a registered domain name."
+                ),
                 "severity": "high",
                 "score_contribution": 35,
-                "evidence": ip_info.get("ip", ""),
+                "evidence": f"{ip_addr} (public)",
             })
-        elif ip_info.get("is_private") or ip_info.get("is_loopback") or ip_info.get("is_reserved"):
+        elif ip_scope == "documentation":
             indicators.append({
-                "id": "IP_HOST_LOCAL_PRIVATE",
-                "title": "Private or Loopback IP Address Hostname",
-                "description": "Hostname points to a private, loopback, or reserved IP address (e.g., 127.0.0.1, 10.x, 192.168.x).",
+                "id": "IP_HOST_DOCUMENTATION",
+                "title": "RFC Documentation / TEST-NET IP Address Hostname",
+                "description": (
+                    f"Hostname points to a non-routable RFC documentation IP address ({ip_addr}; classification: documentation), "
+                    "not an ordinary private network or globally routable public host (ineligible for public GeoIP)."
+                ),
                 "severity": "medium",
                 "score_contribution": 25,
-                "evidence": ip_info.get("ip", ""),
+                "evidence": f"{ip_addr} (documentation)",
+            })
+        elif ip_scope in ("private", "loopback", "link_local"):
+            scope_title = {"private": "Private", "loopback": "Loopback", "link_local": "Link-Local"}[ip_scope]
+            indicators.append({
+                "id": "IP_HOST_LOCAL_PRIVATE",
+                "title": f"{scope_title} IP Address Hostname",
+                "description": (
+                    f"Hostname points to a non-routable {ip_scope.replace('_', '-')} IP address "
+                    f"({ip_addr}; classification: {ip_scope}, ineligible for public GeoIP)."
+                ),
+                "severity": "medium",
+                "score_contribution": 25,
+                "evidence": f"{ip_addr} ({ip_scope})",
+            })
+        elif ip_scope in ("reserved", "multicast", "unspecified", "non_global"):
+            scope_title = ip_scope.replace("_", " ").title()
+            indicators.append({
+                "id": f"IP_HOST_{ip_scope.upper()}",
+                "title": f"Non-Routable {scope_title} IP Address Hostname",
+                "description": (
+                    f"Hostname points to a non-routable special-purpose IP address "
+                    f"({ip_addr}; classification: {ip_scope}, ineligible for public GeoIP)."
+                ),
+                "severity": "medium",
+                "score_contribution": 25,
+                "evidence": f"{ip_addr} ({ip_scope})",
             })
         if "obfuscated_integer" in ip_info:
             indicators.append({

@@ -7,7 +7,7 @@ SIH 2026 — AI-Powered Email Threat Detection Platform
 Synthesizes, cross-correlates, and aggregates forensic findings across
 Modules 1 through 5 into a unified, explainable, bounded email threat assessment.
 
-FOUR-PILLAR EVIDENCE MODEL:
+FIVE-PILLAR EVIDENCE MODEL:
 1. Identity & Authentication Integrity (Modules 1 & 2):
    Evaluates SPF/DKIM/DMARC evidence, domain alignment, and display-name spoofing.
    Budget Cap: 35 points.
@@ -21,6 +21,10 @@ FOUR-PILLAR EVIDENCE MODEL:
 4. Transport & Routing Anomalies (Module 4):
    Evaluates transmission hops, unverified boundaries, and timestamp consistency.
    Budget Cap: 15 points.
+5. Attachment Threats & Payloads (Module 1 -> Module 6):
+   Evaluates metadata-based dangerous extensions, double-extension deception,
+   MIME mismatches, and MIME/payload decoding defects.
+   Budget Cap: 35 points.
 
 CRITICAL FORENSIC AND ETHICAL GUARANTEES:
 1. Zero Network Access: Never performs external network requests, DNS queries,
@@ -43,6 +47,7 @@ VERSION: 1.0.0
 
 from __future__ import annotations
 
+import email.utils
 import json
 import mimetypes
 import os
@@ -94,6 +99,16 @@ PILLAR_BUDGETS: dict[str, int] = {
 }
 
 DIMINISHING_RETURNS_SCALE: tuple[float, ...] = (1.0, 1.3, 1.5)
+
+# Explicit separation between verified cryptographic auth passes and benign heuristics
+CRYPTOGRAPHIC_AUTH_PASS_IDS: frozenset[str] = frozenset({
+    "AUTH_DKIM_PASS",
+    "AUTH_DMARC_PASS",
+})
+BENIGN_HEURISTIC_SIGNAL_IDS: frozenset[str] = frozenset({
+    "URL_ALL_CLEAN",
+    "AI_LEGITIMATE_CONTENT_PREDICTION",
+})
 
 # ---------------------------------------------------------------------------
 # High-Profile Brand Names for Display-Name Spoofing Detection
@@ -309,11 +324,13 @@ def _extract_domain(email_address: str | None) -> str | None:
     """Extract domain from an email address string like 'User <user@example.com>'."""
     if not email_address or not isinstance(email_address, str):
         return None
-    cleaned = email_address.strip()
-    if "<" in cleaned and ">" in cleaned:
-        cleaned = cleaned.split("<")[1].split(">")[0].strip()
-    if "@" in cleaned:
-        return cleaned.split("@")[1].strip().lower()
+    _, addr = email.utils.parseaddr(email_address.strip())
+    target = addr.strip().strip("<>") if addr else email_address.strip()
+    if not addr and "<" in email_address and ">" in email_address:
+        target = email_address.rsplit("<", 1)[1].split(">")[0].strip()
+    if "@" in target:
+        part = target.rsplit("@", 1)[1].strip().lower()
+        return part if part else None
     return None
 
 
@@ -326,16 +343,19 @@ def _check_display_name_spoofing(from_header: str | None) -> tuple[bool, str | N
         return False, None, None
 
     clean = from_header.strip()
-    if "<" not in clean or ">" not in clean:
-        return False, None, None
+    parsed_name, parsed_addr = email.utils.parseaddr(clean)
+    display_name = parsed_name.strip().strip('"').strip("'").lower()
+    email_addr = parsed_addr.strip().lower()
 
-    display_name = clean.split("<")[0].strip().strip('"').strip("'").lower()
-    email_addr = clean.split("<")[1].split(">")[0].strip().lower()
+    if not display_name and "<" in clean and ">" in clean:
+        display_name = clean.rsplit("<", 1)[0].strip().strip('"').strip("'").lower()
+    if (not email_addr or "@" not in email_addr) and "<" in clean and ">" in clean:
+        email_addr = clean.rsplit("<", 1)[1].split(">")[0].strip().lower()
 
     if not display_name or "@" not in email_addr:
         return False, None, None
 
-    addr_domain = email_addr.split("@")[1].strip().lower()
+    addr_domain = email_addr.rsplit("@", 1)[1].strip().lower()
 
     for brand in KNOWN_BRANDS:
         brand_token = brand.replace(" ", "")
@@ -525,6 +545,7 @@ def _evaluate_identity_and_auth(
             positive_signals.append({
                 "id": "AUTH_DKIM_PASS",
                 "indicator": "dkim_pass",
+                "signal_category": "cryptographic_authentication",
                 "title": "Valid Cryptographic DKIM Signature",
                 "source_module": "auth_verifier",
                 "pillar": "identity_auth",
@@ -550,7 +571,25 @@ def _evaluate_identity_and_auth(
                 "contribution": 20,
                 "explanation": "DKIM signature verification failed, indicating content tampering or key mismatch.",
             })
-        elif dkim_overall in ("none", "not_checked", None):
+        elif dkim_overall == "not_checked":
+            missing_evidence.append({
+                "field": "dkim",
+                "status": "not_checked",
+                "reason": "DKIM cryptographic verification was not checked (status: not_checked).",
+            })
+        elif dkim_overall == "unavailable":
+            missing_evidence.append({
+                "field": "dkim",
+                "status": "unavailable",
+                "reason": "DKIM verification was unavailable in the current environment (status: unavailable).",
+            })
+        elif dkim_overall == "indeterminate":
+            missing_evidence.append({
+                "field": "dkim",
+                "status": "indeterminate",
+                "reason": "DKIM verification result was indeterminate (neither pass nor fail).",
+            })
+        elif dkim_overall in ("none", None):
             pass
 
         # B. DMARC policy check
@@ -583,19 +622,57 @@ def _evaluate_identity_and_auth(
             positive_signals.append({
                 "id": "AUTH_DMARC_PASS",
                 "indicator": "dmarc_pass",
+                "signal_category": "cryptographic_authentication",
                 "title": "DMARC Alignment Verified",
                 "source_module": "auth_verifier",
                 "pillar": "identity_auth",
                 "description": "Sender domain aligns with verified cryptographic authentication.",
                 "mitigation_points": 10,
             })
+        elif dmarc_res == "not_checked":
+            missing_evidence.append({
+                "field": "dmarc",
+                "status": "not_checked",
+                "reason": "DMARC policy evaluation was not checked (status: not_checked).",
+            })
+        elif dmarc_res == "unavailable":
+            missing_evidence.append({
+                "field": "dmarc",
+                "status": "unavailable",
+                "reason": "DMARC verification was unavailable (status: unavailable).",
+            })
+        elif dmarc_res == "indeterminate":
+            missing_evidence.append({
+                "field": "dmarc",
+                "status": "indeterminate",
+                "reason": "DMARC policy alignment result was indeterminate (neither pass nor fail).",
+            })
 
-        # C. SPF - Strictly enforce honest absence
+        # C. SPF - Strictly enforce honest absence while preserving status distinctions
         spf_info = auth_data.get("spf", {})
         spf_ind = spf_info.get("independent_result") or spf_info.get("status")
-        if spf_ind in ("not_checked", "none", None):
+        if spf_ind == "not_checked":
             missing_evidence.append({
                 "field": "spf",
+                "status": "not_checked",
+                "reason": "SPF delivery-time connecting IP was not checked from static file (status: not_checked).",
+            })
+        elif spf_ind == "unavailable":
+            missing_evidence.append({
+                "field": "spf",
+                "status": "unavailable",
+                "reason": "SPF evaluation was unavailable (status: unavailable).",
+            })
+        elif spf_ind == "indeterminate":
+            missing_evidence.append({
+                "field": "spf",
+                "status": "indeterminate",
+                "reason": "SPF evaluation was indeterminate (neither pass nor fail).",
+            })
+        elif spf_ind in ("none", None):
+            missing_evidence.append({
+                "field": "spf",
+                "status": str(spf_ind or "none"),
                 "reason": "SPF delivery-time connecting IP was not independently verified from static file.",
             })
 
@@ -694,11 +771,24 @@ def _evaluate_url_threats(
             if not explanation:
                 explanation = "Punycode or non-Latin homograph mimicking legitimate ASCII domain."
         elif "IP_ADDRESS" in ind_id or "IP_HOST" in ind_id:
-            if "PRIVATE" in ind_id or "LOOPBACK" in ind_id:
+            if any(
+                term in ind_id
+                for term in (
+                    "PRIVATE",
+                    "LOOPBACK",
+                    "LINK_LOCAL",
+                    "DOCUMENTATION",
+                    "RESERVED",
+                    "MULTICAST",
+                    "UNSPECIFIED",
+                    "NON_ROUTABLE",
+                    "NON_GLOBAL",
+                )
+            ):
                 base_score = 10
                 severity = "medium"
                 if not explanation:
-                    explanation = "Link references private or internal network IP address."
+                    explanation = "Link references non-public, documentation, or special-purpose IP address."
             else:
                 base_score = 15
                 severity = "medium"
@@ -768,10 +858,14 @@ def _evaluate_url_threats(
         positive_signals.append({
             "id": "URL_ALL_CLEAN",
             "indicator": "clean_urls",
-            "title": "Clean URLs Analyzed",
+            "signal_category": "benign_heuristic",
+            "title": "Clean URLs Analyzed (Static Heuristics)",
             "source_module": "url_analyzer",
             "pillar": "url_threats",
-            "description": f"Analyzed {total_urls} URL(s) with no suspicious heuristic indicators detected.",
+            "description": (
+                f"Static offline heuristics inspected {total_urls} URL(s) with no suspicious indicators "
+                "flagged (non-cryptographic heuristic; URLs were not fetched or checked against live threat intelligence)."
+            ),
             "mitigation_points": 5,
         })
 
@@ -864,10 +958,14 @@ def _evaluate_ai_content(
             positive_signals.append({
                 "id": "AI_LEGITIMATE_CONTENT_PREDICTION",
                 "indicator": "ai_benign_verdict",
-                "title": f"AI Intent Classification: Legitimate ({confidence:.1%} confidence)",
+                "signal_category": "benign_heuristic",
+                "title": f"AI Text Heuristic: Legitimate ({confidence:.1%} softmax)",
                 "source_module": "ai_text_analyzer",
                 "pillar": "ai_content",
-                "description": "Model classified text as consistent with benign email correspondence.",
+                "description": (
+                    "Pretrained transformer heuristic classified text as consistent with benign email "
+                    "correspondence (non-cryptographic heuristic; does not verify security checks)."
+                ),
                 "mitigation_points": 8,
             })
 
@@ -897,10 +995,17 @@ def _evaluate_routing_transport(
     geo_status = str(routing_data.get("geolocation_status", ""))
     geo_enabled = routing_data.get("geolocation_enabled", True)
 
-    if not geo_enabled or "unconfigured" in provider.lower() or "not_found" in geo_status.lower() or "database_not_found" in geo_status.lower() or "none" in provider.lower():
+    if (
+        not geo_enabled
+        or "unconfigured" in provider.lower()
+        or "unavailable" in provider.lower()
+        or "not_found" in geo_status.lower()
+        or "database_not_found" in geo_status.lower()
+        or "none" in provider.lower()
+    ):
         missing_evidence.append({
             "field": "ip_geolocation",
-            "reason": "Offline GeoLite2 database was not configured; IP geolocation lookup was skipped.",
+            "reason": "Offline GeoLite2 database was not configured or unavailable; IP geolocation lookup was skipped.",
         })
 
     hops = routing_data.get("hops")
@@ -908,14 +1013,19 @@ def _evaluate_routing_transport(
     if not isinstance(warnings, list):
         warnings = []
 
-    if hops is None and not warnings and not routing_data.get("anomalies_detected"):
+    has_anomalies = bool(routing_data.get("anomalies_detected"))
+    has_anomaly_warning = any("loop" in str(w).lower() or "mismatch" in str(w).lower() or "inversion" in str(w).lower() for w in warnings)
+    if not has_anomalies and not has_anomaly_warning and (
+        hops is None
+        or routing_data.get("analysis_status") == "no_headers"
+        or (isinstance(hops, list) and len(hops) == 0)
+    ):
         return 0, 0, evidence, positive_signals, missing_evidence, "no_hops"
 
     status = "evaluated"
 
-    # Check for actual transport anomalies (loop, RFC1918 after public, relay mismatch)
-    has_anomalies = bool(routing_data.get("anomalies_detected"))
-    if has_anomalies or any("loop" in str(w).lower() or "mismatch" in str(w).lower() for w in warnings):
+    # Check for actual transport anomalies (loop, RFC1918 after public, relay mismatch, timestamp inversion)
+    if has_anomalies or has_anomaly_warning:
         evidence.append({
             "id": "ROUTING_TRANSPORT_ANOMALY",
             "indicator": "transport_anomaly",
@@ -1049,7 +1159,7 @@ def _evaluate_attachment_threats(
         defects = att.get("decoding_defects") or []
         payload_err = att.get("payload_error")
 
-        # 1. Primary extension threat category
+        # 1. Primary extension threat category (filename/MIME metadata heuristic only)
         if is_dangerous:
             has_any_threat = True
             if det_ext in EXECUTABLE_EXTENSIONS:
@@ -1057,38 +1167,42 @@ def _evaluate_attachment_threats(
                 sev = "critical"
                 ind_label = "executable_extension"
                 ev_id = "ATTACHMENT_EXECUTABLE_EXTENSION"
-                title = f"Executable Attachment Payload ({det_ext})"
+                title = f"High-Risk Executable/Script Extension Detected ({det_ext})"
                 explanation = (
-                    f"Attachment '{att_name}' carries high-risk executable or script extension '{det_ext}' "
-                    f"commonly leveraged for malware delivery (suspicious metadata; contents were not executed)."
+                    f"Attachment '{att_name}' carries high-risk executable or script filename extension '{det_ext}' "
+                    "flagged via filename-extension and MIME metadata rules; payload contents were not inspected or "
+                    "executed to confirm executability."
                 )
             elif det_ext in MACRO_EXTENSIONS:
                 base_pts = 25
                 sev = "high"
                 ind_label = "macro_extension"
                 ev_id = "ATTACHMENT_MACRO_EXTENSION"
-                title = f"Macro-Enabled Document Attachment ({det_ext})"
+                title = f"Macro-Enabled Document Extension Detected ({det_ext})"
                 explanation = (
-                    f"Attachment '{att_name}' carries macro-enabled document extension '{det_ext}' "
-                    f"capable of executing embedded weaponized VBA scripts."
+                    f"Attachment '{att_name}' carries macro-enabled document filename extension '{det_ext}' "
+                    "flagged via filename-extension metadata rules; payload contents were not inspected or executed "
+                    "to verify embedded macros."
                 )
             elif det_ext in RESTRICTED_EXTENSIONS:
                 base_pts = 20
                 sev = "high"
                 ind_label = "restricted_extension"
                 ev_id = "ATTACHMENT_RESTRICTED_EXTENSION"
-                title = f"Restricted Script/Config Attachment ({det_ext})"
+                title = f"Restricted Script/Config Extension Detected ({det_ext})"
                 explanation = (
-                    f"Attachment '{att_name}' carries restricted script or configuration extension '{det_ext}'."
+                    f"Attachment '{att_name}' carries restricted script or configuration filename extension '{det_ext}' "
+                    "flagged via filename-extension metadata rules; payload contents were not inspected or executed."
                 )
             else:
                 base_pts = 20
                 sev = "high"
                 ind_label = "restricted_extension"
                 ev_id = "ATTACHMENT_RESTRICTED_EXTENSION"
-                title = f"Dangerous Attachment Extension ({det_ext})"
+                title = f"Dangerous Attachment Extension Detected ({det_ext})"
                 explanation = (
-                    f"Attachment '{att_name}' carries high-risk extension '{det_ext}'."
+                    f"Attachment '{att_name}' carries high-risk filename extension '{det_ext}' "
+                    "flagged via filename-extension metadata rules; payload contents were not inspected or executed."
                 )
 
             raw_findings.append({
@@ -1159,12 +1273,13 @@ def _evaluate_attachment_threats(
                 if has_double:
                     expl = (
                         f"Declared Content-Type '{ctype}' for attachment '{att_name}' does not corroborate its deceptive "
-                        f"decoy extension '{decoy_ext or 'unknown'}' or payload extension, indicating independent evasion or misconfiguration."
+                        f"decoy extension '{decoy_ext or 'unknown'}' or outer filename extension (metadata heuristic only; "
+                        f"payload contents were not inspected)."
                     )
                 else:
                     expl = (
                         f"Declared Content-Type '{ctype}' for attachment '{att_name}' diverges from standard MIME "
-                        f"mapping for its file extension, indicating evasion or misconfiguration."
+                        f"mapping for its filename extension (metadata heuristic only; payload contents were not inspected)."
                     )
                 raw_findings.append({
                     "id": "ATTACHMENT_MIME_MISMATCH",
@@ -1285,7 +1400,7 @@ def _generate_recommendations(
     risk_level: str,
     evidence: list[dict[str, Any]],
     has_missing_evidence: bool = False,
-    all_positive: bool = False,
+    has_verified_auth: bool = False,
 ) -> list[str]:
     """Generate practical, actionable cybersecurity recommendations tied to findings."""
     recs: list[str] = []
@@ -1311,8 +1426,10 @@ def _generate_recommendations(
     elif risk_level == RISK_LEVEL_LOW:
         recs.append("Exercise standard vigilance. A minor informational anomaly was detected.")
     elif risk_level == RISK_LEVEL_NONE:
-        if has_missing_evidence and not all_positive:
-            recs.append("No negative threat indicators were detected, but some security verifications were incomplete or skipped. Exercise standard caution before trusting unfamiliar senders.")
+        if has_missing_evidence and not has_verified_auth:
+            recs.append("No negative threat indicators were detected, but key security verifications were incomplete or skipped. Exercise standard caution before trusting unfamiliar senders.")
+        elif has_missing_evidence:
+            recs.append("Cryptographic authentication passed where evaluated, though some secondary checks remained unverified. Follow standard organizational email hygiene.")
         else:
             recs.append("No significant threat indicators detected. Follow standard organizational email hygiene.")
     else:
@@ -1404,7 +1521,11 @@ def calculate_email_risk(
             if auth_data is None:
                 try:
                     from src.auth_verifier import verify_authentication
-                    auth_data = verify_authentication(email_data, raw_bytes=raw_bytes)
+                    auth_data = verify_authentication(
+                        email_data,
+                        raw_bytes=raw_bytes,
+                        allow_live_dns=bool(config.get("allow_live_dns", False)),
+                    )
                 except Exception:
                     pass
 
@@ -1425,7 +1546,11 @@ def calculate_email_risk(
             if ai_data is None:
                 try:
                     from src.ai_text_analyzer import analyze_email_text
-                    ai_data = analyze_email_text(email_data)
+                    allow_dl = bool(config.get("allow_model_download", False))
+                    ai_data = analyze_email_text(
+                        email_data,
+                        config={"local_files_only": not allow_dl, "allow_model_download": allow_dl},
+                    )
                 except Exception:
                     pass
 
@@ -1485,6 +1610,8 @@ def calculate_email_risk(
                 },
                 "evidence": [],
                 "positive_signals": [],
+                "cryptographic_verifications": [],
+                "benign_heuristics": [],
                 "limitations": [
                     "Evaluation returned inconclusive due to absence of parsed module data.",
                 ],
@@ -1598,11 +1725,25 @@ def calculate_email_risk(
     clamp_adjustment = final_score - post_floor_score
     risk_level = _determine_risk_level(final_score)
 
-    # F. Determine Explanatory Title
+    # F. Partition cryptographic authentication passes from benign heuristics
+    auth_pass_signals = [
+        p for p in all_positive
+        if p.get("id") in CRYPTOGRAPHIC_AUTH_PASS_IDS
+        or p.get("signal_category") == "cryptographic_authentication"
+    ]
+    benign_heuristic_signals = [
+        p for p in all_positive
+        if p not in auth_pass_signals
+    ]
+    has_verified_auth = bool(auth_pass_signals)
+
+    # Determine Explanatory Title
     if final_score <= THRESHOLD_NONE_MAX:
-        # Distinguish confirmed clean verification from absence of evidence
-        if all_missing and not all_positive:
+        # Distinguish confirmed cryptographic auth verification from absence of evidence or heuristics alone
+        if all_missing and not has_verified_auth:
             verdict_title = "Minimal Threat Detected (Incomplete Verification)"
+        elif all_missing:
+            verdict_title = "Minimal Threat Detected (Partial Checks Unverified)"
         else:
             verdict_title = "Minimal or No Threat Detected"
     elif final_score <= THRESHOLD_LOW_MAX:
@@ -1623,9 +1764,15 @@ def calculate_email_risk(
     else:
         summary_parts.append("No negative threat indicators were triggered.")
 
-    if all_positive:
-        summary_parts.append(f"{len(all_positive)} positive security verification(s) confirmed.")
-    elif all_missing and final_score <= THRESHOLD_NONE_MAX:
+    if auth_pass_signals:
+        summary_parts.append(
+            f"{len(auth_pass_signals)} successful authentication check(s) verified."
+        )
+    if benign_heuristic_signals:
+        summary_parts.append(
+            f"{len(benign_heuristic_signals)} benign heuristic signal(s) observed (non-cryptographic; does not verify security)."
+        )
+    if all_missing and (final_score <= THRESHOLD_NONE_MAX or not has_verified_auth):
         summary_parts.append(f"Note: {len(all_missing)} security check(s) were unverified or missing (see missing_evidence).")
 
     summary = " ".join(summary_parts)
@@ -1634,7 +1781,7 @@ def calculate_email_risk(
         risk_level,
         all_evidence,
         has_missing_evidence=bool(all_missing),
-        all_positive=bool(all_positive),
+        has_verified_auth=has_verified_auth,
     )
 
     # 7. Standard Forensic Limitations
@@ -1717,6 +1864,8 @@ def calculate_email_risk(
         },
         "evidence": all_evidence,
         "positive_signals": all_positive,
+        "cryptographic_verifications": auth_pass_signals,
+        "benign_heuristics": benign_heuristic_signals,
         "limitations": limitations,
         "missing_evidence": all_missing,
         "recommended_actions": recommendations,

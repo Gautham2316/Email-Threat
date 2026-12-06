@@ -154,36 +154,38 @@ class TestPhishingSampleEndToEndPDF(unittest.TestCase):
         if not os.path.exists(self.sample_path):
             self.skipTest(f"Sample not found: {self.sample_path}")
 
-        # Run pipeline
-        parsed = parse_email_file(self.sample_path)
-        with open(self.sample_path, "rb") as f:
-            raw_bytes = f.read()
+        # Run pipeline (strictly offline: zero DNS or HTTP requests)
+        with patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected live DNS")), \
+             patch("auth_verifier.dkim.get_txt", side_effect=AssertionError("Unexpected live DKIM DNS")), \
+             patch("urllib.request.urlopen", side_effect=AssertionError("Unexpected HTTP request")):
+            parsed = parse_email_file(self.sample_path)
+            with open(self.sample_path, "rb") as f:
+                raw_bytes = f.read()
 
-        auth = verify_authentication(parsed, raw_bytes=raw_bytes)
-        urls = analyze_urls(parsed.get("urls", []))
-        routing = analyze_email_routing(parsed.get("received_headers", []), raw_bytes=raw_bytes)
-        body_text = parsed.get("body", {}).get("plain_text") or parsed.get("body_text", "")
-        ai = analyze_email_text(body_text)
+            auth = verify_authentication(parsed, raw_bytes=raw_bytes)
+            urls = analyze_urls(parsed.get("urls", []))
+            routing = analyze_email_routing(parsed.get("received_headers", []), raw_bytes=raw_bytes)
+            ai = analyze_email_text(parsed)
 
-        risk = calculate_email_risk(
-            parsed_email=parsed,
-            auth_result=auth,
-            url_result=urls,
-            routing_result=routing,
-            ai_result=ai,
-        )
+            risk = calculate_email_risk(
+                parsed_email=parsed,
+                auth_result=auth,
+                url_result=urls,
+                routing_result=routing,
+                ai_result=ai,
+            )
 
-        res = generate_forensic_pdf(
-            email_data=parsed,
-            auth_data=auth,
-            url_data=urls,
-            routing_data=routing,
-            ai_data=ai,
-            risk_data=risk,
-            output_path=self.output_pdf,
-            case_id="CASE-PHISH-SAMPLE-01",
-            include_body_excerpt=True,
-        )
+            res = generate_forensic_pdf(
+                email_data=parsed,
+                auth_data=auth,
+                url_data=urls,
+                routing_data=routing,
+                ai_data=ai,
+                risk_data=risk,
+                output_path=self.output_pdf,
+                case_id="CASE-PHISH-SAMPLE-01",
+                include_body_excerpt=True,
+            )
 
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["risk_score"], 85)
@@ -203,11 +205,14 @@ class TestPhishingSampleEndToEndPDF(unittest.TestCase):
         if not os.path.exists(self.sample_path):
             self.skipTest(f"Sample not found: {self.sample_path}")
 
-        res = generate_email_forensic_report(
-            email_path=self.sample_path,
-            output_path=self.output_pdf,
-            case_id="CASE-ORCHESTRATION-01",
-        )
+        with patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected live DNS")), \
+             patch("auth_verifier.dkim.get_txt", side_effect=AssertionError("Unexpected live DKIM DNS")), \
+             patch("urllib.request.urlopen", side_effect=AssertionError("Unexpected HTTP request")):
+            res = generate_email_forensic_report(
+                email_path=self.sample_path,
+                output_path=self.output_pdf,
+                case_id="CASE-ORCHESTRATION-01",
+            )
 
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["risk_score"], 85)
@@ -572,7 +577,7 @@ class TestReportContentAndDeterminism(unittest.TestCase):
         required_phrases = [
             "EXECUTIVE FORENSIC SUMMARY",
             "EMAIL ARTIFACT & MESSAGE METADATA",
-            "FOUR-PILLAR THREAT VECTOR BREAKDOWN",
+            "FIVE-PILLAR THREAT VECTOR BREAKDOWN",
             "SENDER AUTHENTICATION FORENSICS",
             "SUSPICIOUS URL & LINK THREAT HEURISTICS",
             "EMAIL ROUTING & NETWORK TOPOLOGY FORENSICS",
@@ -1121,9 +1126,9 @@ class TestReportGeneratorForensicAuditFixes(unittest.TestCase):
         raw_text = "\n".join(decompressed_parts)
         # Extract, unescape parentheses, and normalize whitespace across text operators
         tokens = re.findall(r"\((.*?)(?<!\\)\)\s*T[jJ]", raw_text)
-        cleaned_tokens = [t.replace(r"\(", "(").replace(r"\)", ")") for t in tokens]
+        cleaned_tokens = [t.replace(r"\(", "(").replace(r"\)", ")").replace(r"\227", "—") for t in tokens]
         normalized_stream = re.sub(r"\s+", " ", " ".join(cleaned_tokens))
-        return f"{raw_text}\n{normalized_stream}"
+        return f"{raw_text.replace(chr(92) + '227', '—')}\n{normalized_stream}"
 
     def test_dkim_alignment_displays_pass_with_actual_mode(self):
         """1. DKIM alignment displays PASS with its actual mode (e.g. relaxed, strict)."""
@@ -1197,8 +1202,8 @@ class TestReportGeneratorForensicAuditFixes(unittest.TestCase):
         self.assertNotIn("SPF Aligned: FAIL", text)
         self.assertNotIn("SPF Aligned: N/A", text)
 
-    def test_zero_received_hops_produces_no_anomalies_and_discloses_missing_evidence(self):
-        """3. Zero Received hops produces 'Anomalies detected: NO' while disclosing missing routing evidence."""
+    def test_zero_received_hops_produces_not_evaluated_and_discloses_missing_evidence(self):
+        """3. Zero Received hops produces 'NOT EVALUATED — NO ROUTING EVIDENCE' while disclosing missing routing evidence."""
         routing_data = {
             "hops": [],
             "total_hops": 0,
@@ -1213,12 +1218,21 @@ class TestReportGeneratorForensicAuditFixes(unittest.TestCase):
             case_id="CASE-ZERO-HOPS",
         )
         text = self._extract_pdf_text_streams(self.output_pdf)
-        self.assertIn("Inspected 0 transmission hop(s). Anomalies detected: NO", text)
+        self.assertIn("Inspected 0 transmission hop(s). Routing Status: NOT EVALUATED — NO ROUTING EVIDENCE", text)
         self.assertIn("No Received header routing evidence available in static artifact", text)
         self.assertIn("Absence of routing headers is not evidence of malicious activity nor proof of route security", text)
 
-    def test_genuine_routing_anomalies_continue_to_produce_anomalies_detected_yes(self):
-        """4. Genuine routing anomalies continue to produce 'Anomalies detected: YES'."""
+        # Unavailable routing checks remain distinct from zero-header artifacts
+        generate_forensic_pdf(
+            routing_data={"analysis_status": "unavailable"},
+            output_path=self.output_pdf,
+            case_id="CASE-UNAVAIL-ROUTING",
+        )
+        text_unavail = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("UNAVAILABLE — ROUTING ANALYSIS NOT PERFORMED", text_unavail)
+
+    def test_genuine_routing_anomalies_produce_anomalies_detected_with_indicators(self):
+        """4. Genuine routing anomalies produce 'ANOMALIES DETECTED' and show specific indicators."""
         # Case A: Explicit authoritative anomalies_detected boolean with hop anomaly
         routing_data_hop = {
             "hops": [
@@ -1241,7 +1255,9 @@ class TestReportGeneratorForensicAuditFixes(unittest.TestCase):
             case_id="CASE-ANOMALY-HOP",
         )
         text_hop = self._extract_pdf_text_streams(self.output_pdf)
-        self.assertIn("Anomalies detected: YES", text_hop)
+        self.assertIn("Routing Status: ANOMALIES DETECTED", text_hop)
+        self.assertIn("Flagged Routing Indicators:", text_hop)
+        self.assertIn("Hop #0: relay_mismatch", text_hop)
 
         # Case B: Routing loop warning
         routing_data_loop = {
@@ -1261,7 +1277,8 @@ class TestReportGeneratorForensicAuditFixes(unittest.TestCase):
             case_id="CASE-ANOMALY-LOOP",
         )
         text_loop = self._extract_pdf_text_streams(self.output_pdf)
-        self.assertIn("Anomalies detected: YES", text_loop)
+        self.assertIn("Routing Status: ANOMALIES DETECTED", text_loop)
+        self.assertIn("Routing loop detected: repeated host transmission cycle", text_loop)
 
     def test_compatibility_with_missing_and_older_format_fields(self):
         """5. Existing report generation remains compatible with missing or older-format fields."""
@@ -1314,7 +1331,7 @@ class TestReportGeneratorForensicAuditFixes(unittest.TestCase):
             case_id="CASE-LEGACY-CLEAN",
         )
         text_clean = self._extract_pdf_text_streams(self.output_pdf)
-        self.assertIn("Anomalies detected: NO", text_clean)
+        self.assertIn("Routing Status: NO ANOMALIES DETECTED", text_clean)
 
         # 5d: Legacy routing data without anomalies_detected field, but with hop anomalies
         legacy_routing_anom = {
@@ -1330,7 +1347,7 @@ class TestReportGeneratorForensicAuditFixes(unittest.TestCase):
             case_id="CASE-LEGACY-ANOM",
         )
         text_anom = self._extract_pdf_text_streams(self.output_pdf)
-        self.assertIn("Anomalies detected: YES", text_anom)
+        self.assertIn("Routing Status: ANOMALIES DETECTED", text_anom)
 
         # 5e: Direct unit testing of _format_alignment_status helper
         self.assertEqual(_format_alignment_status(None), "N/A")
@@ -1384,7 +1401,9 @@ class TestReportGeneratorAttachmentSection(unittest.TestCase):
         extracted = "\n".join(decompressed_parts)
         if not extracted.strip():
             raise RuntimeError(f"PDF extraction failed for {pdf_path}: extracted text is empty")
-        return extracted
+        tokens = re.findall(r"\((.*?)(?<!\\)\)\s*T[jJ]", extracted)
+        normalized_stream = re.sub(r"\s+", " ", " ".join(tokens)).replace(r"\227", "—")
+        return f"{extracted}\n{normalized_stream}"
 
     def test_pdf_generation_without_attachments(self):
         """When an email has no attachments, report displays clean 'NO ATTACHMENTS DETECTED' status."""
@@ -2178,6 +2197,568 @@ class TestReportGeneratorAttachmentSection(unittest.TestCase):
         text = self._extract_pdf_text_streams(self.output_pdf)
         self.assertIn("Unavailable", text)
         self.assertIn("NO ATTACHMENTS DETECTED", text)
+
+    def test_pdf_renders_real_spf_dns_policy_and_disabled_dns_honestly(self):
+        """Section 3 uses auth_verifier's dns_policy schema and never invents an SPF record."""
+        auth_retrieved = {
+            "spf": {
+                "independent_result": "not_checked",
+                "independent_result_reason": "Connecting IP absent in static .eml.",
+                "dns_policy": {
+                    "lookup_result": "retrieved",
+                    "raw_record": "v=spf1 include:_spf.example.net -all",
+                },
+            },
+            "dkim": {"overall_result": "not_checked", "signatures": [{"result": "not_checked"}]},
+            "dmarc": {"result": "not_checked", "alignment": {"dkim": {"result": "not_checked"}, "spf": {"result": "not_checked"}}},
+        }
+        generate_forensic_pdf(auth_data=auth_retrieved, output_path=self.output_pdf, case_id="CASE-SPF-REAL")
+        text_retrieved = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("v=spf1 include:_spf.example.net -all", text_retrieved)
+        self.assertIn("DKIM key DNS lookup skipped", text_retrieved)
+
+        auth_disabled = {
+            "spf": {
+                "independent_result": "not_checked",
+                "independent_result_reason": "Connecting IP absent in static .eml.",
+                "dns_policy": {"lookup_result": "not_checked", "raw_record": None},
+            },
+            "dkim": {"overall_result": "not_checked", "signatures": []},
+            "dmarc": {"result": "not_checked"},
+        }
+        pdf2 = os.path.join(self.temp_dir.name, "spf_disabled.pdf")
+        generate_forensic_pdf(auth_data=auth_disabled, output_path=pdf2, case_id="CASE-SPF-DISABLED")
+        text_disabled = self._extract_pdf_text_streams(pdf2)
+        self.assertIn("Not retrieved (live DNS disabled / not_checked)", text_disabled)
+
+    def test_pdf_renders_routing_analyzer_unique_ips_geolocation_schema(self):
+        """Section 5 extracts geolocation from routing_analyzer's unique_ips & geolocation_summary."""
+        routing_data = {
+            "total_hops": 1,
+            "anomalies_detected": False,
+            "geolocation_summary": {
+                "provider_used": "MockGeoIPProvider",
+                "eligible_public_ips": 1,
+                "geolocated_ips": 1,
+            },
+            "unique_ips": [
+                {
+                    "ip": "203.0.113.42",
+                    "geolocation": {
+                        "lookup_status": "success",
+                        "country": "India",
+                        "city": "Bengaluru",
+                    },
+                }
+            ],
+            "hops": [
+                {
+                    "index": 0,
+                    "by_host": "mx.receiver.example",
+                    "trust_label": "parsed_but_unverified",
+                    "extracted_ips": [{"ip": "203.0.113.42", "ip_type_label": "public", "is_global": True}],
+                }
+            ],
+        }
+        generate_forensic_pdf(routing_data=routing_data, output_path=self.output_pdf, case_id="CASE-GEO-SCHEMA")
+        text = self._extract_pdf_text_streams(self.output_pdf)
+        self.assertIn("Offline GeoIP active (MockGeoIPProvider)", text)
+        self.assertIn("Bengaluru, India", text)
+        self.assertIn("parsed_but_unverified", text)
+
+    def test_generate_email_forensic_report_passes_full_parsed_email_once_and_offline(self):
+        """End-to-end report helper sends full parsed dict to AI once and defaults to offline."""
+        seen_ai_inputs = []
+        from ai_text_analyzer import analyze_email_text as real_ai
+
+        def spy_ai(data, config=None):
+            seen_ai_inputs.append((data, config))
+            return real_ai(
+                data,
+                config={
+                    **(config or {}),
+                    "custom_classifier": lambda txt: {
+                        "predicted_index": 1,
+                        "raw_label": "LABEL_1",
+                        "confidence": 0.99,
+                        "probabilities": {"LABEL_0": 0.01, "LABEL_1": 0.99},
+                        "is_truncated": False,
+                    },
+                },
+            )
+
+        sample_path = os.path.join(SAMPLES_DIR, "phishing_sample.eml")
+        with patch("src.ai_text_analyzer.analyze_email_text", side_effect=spy_ai), \
+             patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected DNS")):
+            res = generate_email_forensic_report(sample_path, output_path=self.output_pdf, case_id="CASE-FULL-AI")
+
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(len(seen_ai_inputs), 1)
+        self.assertIsInstance(seen_ai_inputs[0][0], dict)
+        self.assertIn("email_metadata", seen_ai_inputs[0][0])
+        self.assertTrue(seen_ai_inputs[0][1]["local_files_only"])
+
+    def test_pdf_renders_ai_actual_metadata_missing_unavailable_and_custom_model_id(self):
+        """Section 6 reads model_metadata.model_status & model_id without fabricating names or execution."""
+        # 1. Custom model_id + actual model_status + numeric confidence
+        custom_ai = {
+            "analysis_status": "success",
+            "classification": {"semantic_verdict": "phishing", "confidence": 0.875},
+            "model_metadata": {
+                "model_status": "loaded",
+                "model_id": "custom-org/phish-bert-v2",
+            },
+            "raw_model_output": {"raw_label": "LABEL_1"},
+        }
+        pdf_custom = os.path.join(self.temp_dir.name, "ai_custom.pdf")
+        generate_forensic_pdf(ai_data=custom_ai, output_path=pdf_custom, case_id="CASE-AI-CUSTOM")
+        txt_custom = self._extract_pdf_text_streams(pdf_custom)
+        self.assertIn("custom-org/phish-bert-v2", txt_custom)
+        self.assertIn("loaded", txt_custom)
+        self.assertIn("87.50%", txt_custom)
+        self.assertNotIn("aamoshdahal/email-phishing-distilbert-finetuned", txt_custom)
+
+        # 2. Unavailable model (no confidence, unavailable model_status)
+        unavail_ai = {
+            "analysis_status": "unavailable",
+            "classification": {"semantic_verdict": "unknown", "confidence": None},
+            "model_metadata": {
+                "model_status": "unavailable",
+                "model_id": "local-org/offline-distilbert",
+            },
+        }
+        pdf_unavail = os.path.join(self.temp_dir.name, "ai_unavail.pdf")
+        generate_forensic_pdf(ai_data=unavail_ai, output_path=pdf_unavail, case_id="CASE-AI-UNAVAIL")
+        txt_unavail = self._extract_pdf_text_streams(pdf_unavail)
+        self.assertIn("unavailable", txt_unavail)
+        self.assertIn("local-org/offline-distilbert", txt_unavail)
+        self.assertIn("N/A (not executed)", txt_unavail)
+        self.assertNotIn("0.00%", txt_unavail)
+
+        # 3. Missing metadata (must not fabricate default DistilBERT name or 'loaded' status)
+        missing_ai = {"verdict": "unknown"}
+        pdf_missing = os.path.join(self.temp_dir.name, "ai_missing.pdf")
+        generate_forensic_pdf(ai_data=missing_ai, output_path=pdf_missing, case_id="CASE-AI-MISSING")
+        txt_missing = self._extract_pdf_text_streams(pdf_missing)
+        self.assertIn("Unavailable (not specified)", txt_missing)
+        self.assertIn("unavailable", txt_missing)
+        self.assertNotIn("aamoshdahal/email-phishing-distilbert-finetuned", txt_missing)
+
+    def test_pdf_renders_reply_to_alignment_unavailable_geoip_and_html_body_excerpt(self):
+        """PDF renders Reply-To alignment divergence, unavailable GeoIP honesty, and stripped HTML-only excerpt."""
+        email_data = {
+            "email_metadata": {
+                "subject": "HTML Only Invoice",
+                "from": "Billing <billing@legit.example>",
+                "reply_to": "attacker@collect.example",
+                "return_path": "<billing@legit.example>",
+            },
+            "body": {
+                "plain_text": None,
+                "html": "<html><style>p{color:red}</style><body><script>bad()</script><p>Please wire funds today.</p></body></html>",
+            },
+        }
+        auth_data = {
+            "spf": {"independent_result": "not_checked", "dns_policy": {"lookup_result": "not_checked"}},
+            "dkim": {"overall_result": "not_checked"},
+            "dmarc": {"result": "not_checked"},
+        }
+        routing_data = {
+            "total_hops": 1,
+            "anomalies_detected": False,
+            "geolocation_summary": {
+                "provider_used": "OfflineGeoIPProvider (unavailable)",
+                "eligible_public_ips": 1,
+                "geolocated_ips": 0,
+                "geoip_init_error": "Configured database file not found",
+            },
+            "unique_ips": [
+                {
+                    "ip": "93.184.216.34",
+                    "geolocation": {"lookup_status": "not_checked", "reason": "Configured database file not found"},
+                }
+            ],
+            "hops": [
+                {
+                    "index": 0,
+                    "by_host": "mx.receiver.example",
+                    "trust_label": "parsed_but_unverified",
+                    "extracted_ips": [{"ip": "93.184.216.34", "ip_type_label": "public", "is_global": True}],
+                }
+            ],
+        }
+        pdf_path = os.path.join(self.temp_dir.name, "phase3_polish.pdf")
+        generate_forensic_pdf(
+            email_data=email_data,
+            auth_data=auth_data,
+            routing_data=routing_data,
+            output_path=pdf_path,
+            case_id="CASE-PHASE3-PDF",
+            include_body_excerpt=True,
+        )
+        text = self._extract_pdf_text_streams(pdf_path)
+        self.assertIn("Reply-To Header Alignment", text)
+        self.assertIn("DIVERGENT (Mismatch)", text)
+        self.assertIn("GeoLite2 database unavailable / not configured", text)
+        self.assertIn("Please wire funds today.", text)
+        self.assertNotIn("bad()", text)
+
+    def test_evidence_ledger_preserves_long_rationale_without_truncation_and_splits_pages(self):
+        """Long evidence rationales are wrapped cleanly without truncation and multi-row ledgers span pages."""
+        long_marker = "UNIQUE_UNTRUNCATED_END_MARKER_987654"
+        long_rationale = (
+            "Multi-sentence forensic explanation validating why domain alignment and behavioral link signals "
+            "triggered this indicator across the inspected artifact without losing trailing analytical context. "
+            * 3
+            + long_marker
+        )
+        evidence_rows = []
+        for idx in range(18):
+            evidence_rows.append({
+                "pillar": "url_threats",
+                "indicator": f"custom_indicator_{idx:02d}",
+                "severity": "medium",
+                "occurrence_count": 1,
+                "raw_points": 2,
+                "dampened_points": 2,
+                "pillar_cap_reduction": 0,
+                "score_contribution": 2 if idx < 15 else 0,
+                "explanation": long_rationale if idx == 0 else f"Detailed rationale row {idx}: " + ("forensic context " * 12),
+            })
+        risk_data = {
+            "risk_score": 30,
+            "risk_level": "low",
+            "verdict_title": "Low Risk — Review Recommended",
+            "summary": "Isolated multi-row rationale stress test.",
+            "pillar_scores": {
+                "identity_authentication": {"score": 0, "max_possible": 35, "uncapped_dampened_score": 0, "cap_reduction": 0, "status": "evaluated", "signals_count": 0},
+                "url_threats": {"score": 30, "max_possible": 35, "uncapped_dampened_score": 30, "cap_reduction": 0, "status": "evaluated", "signals_count": 15},
+                "ai_content_analysis": {"score": 0, "max_possible": 25, "uncapped_dampened_score": 0, "cap_reduction": 0, "status": "evaluated", "signals_count": 0},
+                "routing_transport": {"score": 0, "max_possible": 15, "uncapped_dampened_score": 0, "cap_reduction": 0, "status": "evaluated", "signals_count": 0},
+                "attachment_threats": {"score": 0, "max_possible": 35, "uncapped_dampened_score": 0, "cap_reduction": 0, "status": "no_attachments", "signals_count": 0},
+            },
+            "evidence": evidence_rows,
+            "scoring_metadata": {
+                "capped_pillar_scores_sum": 30,
+                "synergy_bonus": 0,
+                "mitigation_discount": 0,
+                "single_signal_safeguard_reduction": 0,
+                "critical_floor_adjustment": 0,
+                "clamp_adjustment": 0,
+            },
+        }
+        ai_data = {
+            "classification": {"semantic_verdict": "phishing", "confidence": 0.999},
+            "model_metadata": {"model_status": "loaded", "model_id": "distilbert-test"},
+            "analysis_status": "completed",
+        }
+        pdf_path = os.path.join(self.temp_dir.name, "long_ledger.pdf")
+        res = generate_forensic_pdf(
+            ai_data=ai_data,
+            risk_data=risk_data,
+            output_path=pdf_path,
+            case_id="SIH-2026-CASE-LONG",
+            include_body_excerpt=False,
+        )
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(pdf_path)
+        self.assertIn(long_marker, text)
+        self.assertIn("Five-Pillar Composite Risk Score:", text)
+        self.assertIn("AI Semantic Classifier", text)
+        self.assertIn("Analyst Review Notice", text)
+        self.assertIn("99.90%", text)
+        self.assertIn("Important Scientific & Forensic Note:", text)
+        self.assertIn("Page 1 of ", text)
+        self.assertIn("Page 2 of ", text)
+
+    def test_url_198_51_100_24_pdf_classification_and_score_reconciliation(self):
+        """Real PDF report for http://198.51.100.24/login classifies documentation IP and reconciles Mod.3 35 -> Pillar/Ledger 20."""
+        from url_analyzer import analyze_urls
+
+        url_res = analyze_urls("http://198.51.100.24/login")
+        email_data = {
+            "email_metadata": {
+                "subject": "Verify Portal",
+                "from": "Notice <notice@example.org>",
+                "to": ["recipient@example.com"],
+            },
+            "file_metadata": {"filename": "doc_url.eml", "file_size_bytes": 512},
+            "body": {"plain_text": "Visit http://198.51.100.24/login to review."},
+            "attachments": [],
+        }
+        ai_data = {
+            "classification": {"semantic_verdict": "phishing", "confidence": 0.999},
+            "model_metadata": {"model_status": "loaded", "model_id": "distilbert-test"},
+            "analysis_status": "completed",
+        }
+        risk_data = calculate_email_risk(
+            parsed_email=email_data,
+            url_result=url_res,
+            ai_result=ai_data,
+        )
+        # Expect URL=20 (cap 35) + AI=25 (cap 25) + synergy=10 = 55 total composite
+        self.assertEqual(risk_data["pillar_scores"]["url_threats"]["score"], 20)
+        self.assertEqual(risk_data["risk_score"], 55)
+
+        pdf_path = os.path.join(self.temp_dir.name, "doc_url_reconcile.pdf")
+        res = generate_forensic_pdf(
+            email_data=email_data,
+            url_data=url_res,
+            ai_data=ai_data,
+            risk_data=risk_data,
+            output_path=pdf_path,
+            case_id="SIH-2026-DOC-RECONCILE",
+            include_body_excerpt=True,
+        )
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(pdf_path)
+
+        # Issue A checks: documentation classification, never IP_HOST_LOCAL_PRIVATE
+        self.assertIn("IP_HOST_DOCUMENTATION", text)
+        self.assertNotIn("IP_HOST_LOCAL_PRIVATE", text)
+        self.assertIn("classification: documentation", text)
+
+        # Issue B checks: Five-Pillar URL 20/35, Mod. 3 Raw 35, Evidence Ledger 20, Composite 55
+        self.assertIn("Maximum Standalone URL Score (Module 3): 35/100", text)
+        self.assertIn("Authoritative Five-Pillar URL Score (Sections 2 & 7): 20/35 pts", text)
+        self.assertIn("CUMULATIVE URL PILLAR RECONCILIATION:", text)
+        self.assertIn("+20 / 35", text)
+        self.assertIn("URL_IP_HOST_DOCUMENTATION", text)
+        self.assertIn("Ledger plus adjustments (55) matches final score exactly.", text)
+
+    def test_bec_pdf_high_bec_with_low_composite_shows_page1_callout_and_section_6b(self):
+        """HIGH BEC alongside 25/100 composite renders Page 1 escalation + Section 6B without altering composite score."""
+        email_data = {
+            "email_metadata": {
+                "subject": "Confidential Board Request",
+                "from": "CEO <ceo.exec@gmail.com>",
+                "reply_to": "cards.desk@fast-voucher.example",
+                "to": ["finance@acme.example"],
+            },
+            "file_metadata": {"filename": "bec_gift_card.eml", "file_size_bytes": 640},
+            "body": {"plain_text": "Please purchase gift cards discreetly and do not call."},
+            "attachments": [],
+        }
+        ai_data = {
+            "classification": {"semantic_verdict": "phishing", "confidence": 0.999},
+            "model_metadata": {"model_status": "loaded", "model_id": "distilbert-test"},
+            "analysis_status": "completed",
+        }
+        risk_data = calculate_email_risk(parsed_email=email_data, ai_result=ai_data)
+        self.assertEqual(risk_data["risk_score"], 25)
+
+        bec_data = {
+            "analysis_status": "completed",
+            "bec_risk_level": "high",
+            "escalation_recommended": True,
+            "detected_patterns": ["BEC_GIFT_CARD_PURCHASE_SCAM", "BEC_VERIFICATION_BYPASS_PLEA"],
+            "triggered_rules": [
+                {
+                    "rule_id": "BEC_GIFT_CARD_PURCHASE_SCAM",
+                    "severity": "HIGH",
+                    "category": "financial_scam",
+                    "source": "body",
+                    "corroboration": {
+                        "corroborated": True,
+                        "supporting_rule_ids": ["BEC_VERIFICATION_BYPASS_PLEA"],
+                    },
+                    "explanation": "Executive gift card purchase request detected.",
+                    "matched_evidence": ["Purchase 6 gift cards immediately."],
+                },
+                {
+                    "rule_id": "BEC_VERIFICATION_BYPASS_PLEA",
+                    "severity": "HIGH",
+                    "category": "verification_bypass",
+                    "source": "body",
+                    "corroboration": {
+                        "corroborated": True,
+                        "supporting_rule_ids": ["BEC_GIFT_CARD_PURCHASE_SCAM"],
+                    },
+                    "explanation": "Explicit out-of-band phone verification bypass requested.",
+                    "matched_evidence": ["Do not call me, reply by email only."],
+                },
+            ],
+            "corroborated_evidence": [
+                {
+                    "rule_id": "BEC_GIFT_CARD_PURCHASE_SCAM",
+                    "category": "financial_scam",
+                    "severity": "HIGH",
+                    "supporting_rule_ids": ["BEC_VERIFICATION_BYPASS_PLEA"],
+                    "summary": "Actionable gift-card ask paired with verification bypass and freemail CEO display name.",
+                }
+            ],
+            "identity_observations": {
+                "from_display_name": "CEO Alex Vance",
+                "from_domain": "gmail.com",
+                "from_is_freemail": True,
+                "from_claims_executive_title": True,
+                "reply_to_domain": "fast-voucher.example",
+                "reply_to_differs_from_sender": True,
+                "configured_trusted_org_domains": ["acme.example"],
+            },
+            "contextual_modifiers": {
+                "verification_bypass_present": True,
+                "secrecy_framing_present": True,
+                "coercive_urgency_present": True,
+                "boilerplate_footer_stripped": False,
+                "text_truncated": False,
+            },
+            "limitations": [
+                "BEC findings are heuristic behavioural assessments and require out-of-band confirmation."
+            ],
+        }
+
+        pdf_path = os.path.join(self.temp_dir.name, "high_bec_low_composite.pdf")
+        res = generate_forensic_pdf(
+            email_data=email_data,
+            ai_data=ai_data,
+            risk_data=risk_data,
+            bec_data=bec_data,
+            output_path=pdf_path,
+            case_id="SIH-2026-BEC-HIGH",
+            include_body_excerpt=False,
+        )
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(pdf_path)
+
+        # Five-pillar composite score remains 25/100
+        self.assertIn("25/100", text)
+        # Page 1 escalation callout & Section 6B
+        self.assertIn("Independent BEC Assessment: HIGH RISK", text)
+        self.assertIn("ANALYST ESCALATION RECOMMENDED", text)
+        self.assertIn("6B. BUSINESS EMAIL COMPROMISE (BEC) ANALYSIS", text)
+        self.assertIn("Independent BEC assessment: findings are not added to the five-pillar composite risk score.", text)
+        self.assertIn("BEC_GIFT_CARD_PURCHASE_SCAM", text)
+        self.assertIn("BEC_VERIFICATION_BYPASS_PLEA", text)
+        self.assertIn("fast-voucher.example", text)
+        self.assertIn("Verification Bypass Plea", text)
+        self.assertIn("out-of-band confirmation", text)
+        self.assertIn("Purchase 6 gift cards immediately.", text)
+
+    def test_bec_pdf_unavailable_renders_unavailable_never_none_or_safe(self):
+        """Unavailable BEC payload surfaces UNAVAILABLE warnings and never NONE or SAFE."""
+        bec_unavailable = {
+            "analysis_status": "unavailable",
+            "bec_risk_level": "unavailable",
+            "escalation_recommended": False,
+            "error": "BEC engine unavailable due to malformed input.",
+            "limitations": ["BEC analysis did not run; Absence of findings is NOT safety."],
+        }
+        pdf_path = os.path.join(self.temp_dir.name, "bec_unavailable.pdf")
+        res = generate_forensic_pdf(
+            email_data={
+                "email_metadata": {"subject": "Test", "from": "sender@example.org", "to": ["r@example.org"]},
+                "file_metadata": {"filename": "unavail.eml", "file_size_bytes": 128},
+                "body": {"plain_text": "Hello"},
+                "attachments": [],
+            },
+            risk_data={"risk_score": 0, "risk_level": "SAFE", "pillar_scores": {}, "evidence_ledger": []},
+            bec_data=bec_unavailable,
+            output_path=pdf_path,
+            case_id="SIH-2026-BEC-UNAVAIL",
+            include_body_excerpt=False,
+        )
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(pdf_path)
+        self.assertIn("Independent BEC Assessment: UNAVAILABLE", text)
+        self.assertIn("6B. BUSINESS EMAIL COMPROMISE (BEC) ANALYSIS", text)
+        self.assertIn("UNAVAILABLE", text)
+        self.assertIn("Unavailable (analysis incomplete)", text)
+        self.assertNotIn("None detected", text)
+
+    def test_bec_pdf_missing_bec_data_remains_backward_compatible(self):
+        """Legacy generate_forensic_pdf call without bec_data succeeds and notes NOT PROVIDED / UNAVAILABLE."""
+        pdf_path = os.path.join(self.temp_dir.name, "bec_missing.pdf")
+        res = generate_forensic_pdf(
+            email_data={
+                "email_metadata": {"subject": "Weekly Sync", "from": "team@example.org", "to": ["u@example.org"]},
+                "file_metadata": {"filename": "sync.eml", "file_size_bytes": 150},
+                "body": {"plain_text": "See agenda attached."},
+                "attachments": [],
+            },
+            risk_data={"risk_score": 0, "risk_level": "LOW", "pillar_scores": {}, "evidence_ledger": []},
+            output_path=pdf_path,
+            case_id="SIH-2026-BEC-MISSING",
+            include_body_excerpt=False,
+        )
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(pdf_path)
+        self.assertIn("6B. BUSINESS EMAIL COMPROMISE (BEC) ANALYSIS", text)
+        self.assertIn("NOT PROVIDED / UNAVAILABLE", text)
+        self.assertNotIn("Independent BEC Assessment: HIGH RISK", text)
+
+    def test_bec_pdf_long_wrapped_rules_evidence_and_pii_masking_clean_pagination(self):
+        """Multi-rule long BEC tables paginate cleanly and redact local@domain emails."""
+        long_marker = "LONG_CORROBORATION_END_MARKER_4B3"
+        many_rules = [
+            {
+                "rule_id": f"BEC_SYNTHETIC_RULE_{idx}",
+                "severity": "HIGH" if idx % 2 == 0 else "MEDIUM",
+                "category": "payment_diversion",
+                "source": "body",
+                "corroboration": {
+                    "corroborated": True,
+                    "supporting_rule_ids": ["BEC_VERIFICATION_BYPASS_PLEA"],
+                },
+                "explanation": f"Rule {idx}: payment diversion requested by fraud.actor{idx}@evil.example for vendor invoice.",
+                "matched_evidence": [f"Transfer settlement funds to payroll.desk{idx}@spoof.example immediately."],
+            }
+            for idx in range(1, 8)
+        ]
+        bec_data = {
+            "analysis_status": "completed",
+            "bec_risk_level": "high",
+            "escalation_recommended": True,
+            "detected_patterns": [f"BEC_SYNTHETIC_RULE_{idx}" for idx in range(1, 8)],
+            "triggered_rules": many_rules,
+            "corroborated_evidence": [
+                {
+                    "rule_id": "BEC_SYNTHETIC_RULE_1",
+                    "category": "payment_diversion",
+                    "severity": "HIGH",
+                    "supporting_rule_ids": ["BEC_SYNTHETIC_RULE_2", "BEC_SYNTHETIC_RULE_3"],
+                    "summary": ("Corroborated multi-paragraph payment diversion narrative. " * 12) + long_marker,
+                }
+            ],
+            "identity_observations": {
+                "from_display_name": "Finance VP <vp.real@corp.example>",
+                "from_domain": "gmail.com",
+                "reply_to_domain": "spoof.example",
+                "reply_to_differs_from_sender": True,
+            },
+            "contextual_modifiers": {
+                "verification_bypass_present": True,
+                "secrecy_framing_present": True,
+                "text_truncated": False,
+            },
+            "limitations": ["Verification required with finance.contact@corp.example out of band."],
+        }
+        pdf_path = os.path.join(self.temp_dir.name, "bec_long_wrapped.pdf")
+        res = generate_forensic_pdf(
+            analysis_results={
+                "email_data": {
+                    "email_metadata": {"subject": "Invoice Change", "from": "VP <vp@gmail.com>", "to": ["ap@corp.example"]},
+                    "file_metadata": {"filename": "long_bec.eml", "file_size_bytes": 512},
+                    "body": {"plain_text": "Update ACH routing details."},
+                    "attachments": [],
+                },
+                "risk_data": {"risk_score": 15, "risk_level": "LOW", "pillar_scores": {}, "evidence_ledger": []},
+                "bec_analysis": bec_data,
+            },
+            output_path=pdf_path,
+            case_id="SIH-2026-BEC-LONG",
+            include_body_excerpt=False,
+        )
+        self.assertEqual(res["status"], "success")
+        text = self._extract_pdf_text_streams(pdf_path)
+        self.assertIn(long_marker, text)
+        self.assertIn("BEC_SYNTHETIC_RULE_7", text)
+        self.assertIn("Page 2 of ", text)
+        self.assertNotIn("fraud.actor1@evil.example", text)
+        self.assertNotIn("payroll.desk1@spoof.example", text)
+        self.assertNotIn("vp.real@corp.example", text)
+        self.assertNotIn("finance.contact@corp.example", text)
+        self.assertIn("[redacted]@evil.example", text)
 
 
 if __name__ == "__main__":

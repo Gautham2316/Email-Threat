@@ -95,19 +95,44 @@ _RFC2822_DATE_PATTERN: re.Pattern[str] = re.compile(
 # IP EXTRACTION AND CLASSIFICATION (STAGE 3)
 # ===========================================================================
 
+_IPV4_RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_IPV4_DOCUMENTATION_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.ip_network("192.0.2.0/24"),     # TEST-NET-1 (RFC 5737)
+    ipaddress.ip_network("198.51.100.0/24"),  # TEST-NET-2 (RFC 5737)
+    ipaddress.ip_network("203.0.113.0/24"),   # TEST-NET-3 (RFC 5737)
+)
+_IPV4_SPECIAL_RESERVED_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.ip_network("0.0.0.0/8"),        # "This host on this network" (RFC 1122)
+    ipaddress.ip_network("100.64.0.0/10"),    # Shared Address Space / CGNAT (RFC 6598)
+    ipaddress.ip_network("192.0.0.0/24"),     # IETF Protocol Assignments (RFC 6890)
+    ipaddress.ip_network("198.18.0.0/15"),    # Benchmarking (RFC 2544)
+    ipaddress.ip_network("240.0.0.0/4"),      # Reserved for Future Use + Broadcast (RFC 1112 / 919)
+)
+_IPV6_ULA_NETWORK: ipaddress.IPv6Network = ipaddress.ip_network("fc00::/7")  # RFC 4193 Private
+_IPV6_DOCUMENTATION_NETWORK: ipaddress.IPv6Network = ipaddress.ip_network("2001:db8::/32")  # RFC 3849
+_IPV6_SPECIAL_RESERVED_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("100::/64"),         # Discard-Only (RFC 6666)
+    ipaddress.ip_network("2001:2::/48"),      # Benchmarking (RFC 5180)
+    ipaddress.ip_network("2001:10::/28"),     # Deprecated ORCHID (RFC 4843)
+    ipaddress.ip_network("2001:20::/28"),     # ORCHIDv2 (RFC 7343)
+    ipaddress.ip_network("5f00::/16"),        # Segment Routing SRv6 SIDs (RFC 9602)
+)
+
+
 def classify_ip_address(ip_candidate: str) -> dict[str, Any] | None:
     """
-    Validate and classify a candidate IP string using standard library ipaddress.
+    Validate and classify a candidate IP string using RFC special-purpose ranges
+    and Python's ipaddress module.
 
-    Parameters
-    ----------
-    ip_candidate : str
-        Candidate IPv4 or IPv6 string.
-
-    Returns
-    -------
-    dict[str, Any] or None
-        Structured IP metadata if valid; None if parsing fails.
+    Note: Python's ip_obj.is_private is True for many non-RFC1918 ranges including
+    TEST-NET documentation (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24,
+    2001:db8::/32), loopback, link-local, unspecified, and reserved blocks. This
+    function separates genuine RFC1918/RFC4193 private space from documentation,
+    reserved, loopback, link-local, multicast, unspecified, and public addresses.
     """
     cleaned = ip_candidate.strip().strip("[]").strip()
     if cleaned.lower().startswith("ipv6:"):
@@ -122,53 +147,57 @@ def classify_ip_address(ip_candidate: str) -> dict[str, Any] | None:
         return None
 
     version = ip_obj.version
-    is_global = ip_obj.is_global
-    is_private = ip_obj.is_private
-    is_loopback = ip_obj.is_loopback
-    is_link_local = ip_obj.is_link_local
-    is_multicast = ip_obj.is_multicast
-    is_reserved = ip_obj.is_reserved
-    is_unspecified = ip_obj.is_unspecified
+    target_ip = ip_obj.ipv4_mapped if (version == 6 and ip_obj.ipv4_mapped is not None) else ip_obj
 
-    # Determine descriptive scope label
-    if is_loopback:
+    is_unspecified = bool(target_ip.is_unspecified)
+    is_loopback = bool(target_ip.is_loopback)
+    is_link_local = bool(target_ip.is_link_local)
+    is_multicast = bool(target_ip.is_multicast)
+
+    if target_ip.version == 4:
+        is_documentation = any(target_ip in net for net in _IPV4_DOCUMENTATION_NETWORKS)
+        is_private_rfc = any(target_ip in net for net in _IPV4_RFC1918_NETWORKS)
+        is_special_reserved = any(target_ip in net for net in _IPV4_SPECIAL_RESERVED_NETWORKS)
+    else:
+        is_documentation = target_ip in _IPV6_DOCUMENTATION_NETWORK
+        is_private_rfc = target_ip in _IPV6_ULA_NETWORK
+        is_special_reserved = any(target_ip in net for net in _IPV6_SPECIAL_RESERVED_NETWORKS)
+
+    is_reserved_effective = bool(target_ip.is_reserved or is_documentation or is_special_reserved)
+
+    # Determine accurate non-overlapping scope label before consulting ip_obj.is_global
+    if is_unspecified:
+        ip_type_label = "unspecified"
+    elif is_loopback:
         ip_type_label = "loopback"
     elif is_link_local:
         ip_type_label = "link_local"
-    elif is_private:
-        ip_type_label = "private"
     elif is_multicast:
         ip_type_label = "multicast"
-    elif is_reserved:
+    elif is_documentation:
+        ip_type_label = "documentation"
+    elif is_reserved_effective:
         ip_type_label = "reserved"
-    elif is_unspecified:
-        ip_type_label = "unspecified"
-    elif is_global:
+    elif is_private_rfc:
+        ip_type_label = "private"
+    elif bool(target_ip.is_global):
         ip_type_label = "public"
     else:
-        ip_type_label = "non_global"
+        ip_type_label = "reserved"
 
-    # Strictly define eligibility for public geolocation lookup:
-    # Must be global and NOT private, loopback, link-local, multicast, reserved, or unspecified.
-    is_eligible = (
-        is_global
-        and not is_private
-        and not is_loopback
-        and not is_link_local
-        and not is_multicast
-        and not is_reserved
-        and not is_unspecified
-    )
+    is_eligible = ip_type_label == "public"
+    is_global = is_eligible
 
     return {
         "ip": str(ip_obj),
         "version": version,
         "is_global": is_global,
-        "is_private": is_private,
+        "is_private": is_private_rfc,
+        "is_documentation": is_documentation,
         "is_loopback": is_loopback,
         "is_link_local": is_link_local,
         "is_multicast": is_multicast,
-        "is_reserved": is_reserved,
+        "is_reserved": is_reserved_effective,
         "is_unspecified": is_unspecified,
         "is_eligible_for_geolocation": is_eligible,
         "ip_type_label": ip_type_label,
@@ -192,35 +221,46 @@ def extract_and_classify_ips(text: str) -> list[dict[str, Any]]:
     if not text or not isinstance(text, str):
         return []
 
-    # Pre-clean known prefix wrappers
+    # Pre-clean explicit 'IPv6:' wrappers so addresses parse cleanly
     cleaned_text = re.sub(r"IPv6:\s*", "", text, flags=re.IGNORECASE)
 
-    # 1. Bracketed tokens e.g. [192.168.1.1] or [2001:db8::1]
-    bracketed = re.findall(r"\[([a-fA-F0-9:.]+)\]", cleaned_text)
+    # Collect (start_pos, token) matches across bracketed, IPv6, and bare IPv4 forms
+    matched_tokens: list[tuple[int, str]] = []
+    ipv6_spans: list[tuple[int, int]] = []
 
-    # 2. Bare IPv4 addresses
-    ipv4s = _IPV4_PATTERN.findall(cleaned_text)
+    # 1. Bracketed tokens e.g. [192.168.1.1], [::1], [2001:db8::192.0.2.1], [fe80::1%eth0]
+    for m in re.finditer(r"\[([a-fA-F0-9:.%A-Za-z_\-]+)\]", cleaned_text):
+        cand = m.group(1).strip()
+        if classify_ip_address(cand) is not None:
+            matched_tokens.append((m.start(), cand))
+            if ":" in cand:
+                ipv6_spans.append((m.start(), m.end()))
 
-    # 3. Candidate bare IPv6 addresses (with colons)
-    ipv6_tokens = re.findall(
-        r"\b(?:[a-fA-F0-9]{1,4}:){2,7}[a-fA-F0-9]{1,4}\b|\b[a-fA-F0-9:]*::[a-fA-F0-9:]*\b",
-        cleaned_text,
+    # 2. Bare or compressed IPv6 tokens (handles ::1, 2001:db8::, ::ffff:192.0.2.1, 2001:db8::192.0.2.1, fe80::1%eth0)
+    bare_ipv6_re = re.compile(
+        r"(?<![a-fA-F0-9:])"
+        r"((?:[a-fA-F0-9]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[a-fA-F0-9]{0,4})(?:%[A-Za-z0-9_.\-]+)?)"
+        r"(?!\.\d)(?![a-fA-F0-9:])"
     )
+    for m in bare_ipv6_re.finditer(cleaned_text):
+        cand = m.group(1).strip(".")
+        if classify_ip_address(cand) is not None:
+            matched_tokens.append((m.start(), cand))
+            ipv6_spans.append((m.start(1), m.end(1)))
 
-    # Merge candidates preserving order of appearance
-    candidates: list[str] = []
-    seen: set[str] = set()
+    # 3. Bare IPv4 addresses, skipping any span inside a valid IPv4-embedded IPv6 token
+    for m in _IPV4_PATTERN.finditer(cleaned_text):
+        pos = m.start()
+        if any(s <= pos < e for s, e in ipv6_spans):
+            continue
+        matched_tokens.append((pos, m.group(0)))
 
-    for token in bracketed + ipv4s + ipv6_tokens:
-        token_clean = token.strip().strip(".")
-        if len(token_clean) >= 2 and token_clean not in seen:
-            seen.add(token_clean)
-            candidates.append(token_clean)
+    matched_tokens.sort(key=lambda item: item[0])
 
     results: list[dict[str, Any]] = []
     seen_ips: set[str] = set()
 
-    for cand in candidates:
+    for _, cand in matched_tokens:
         classified = classify_ip_address(cand)
         if classified and classified["ip"] not in seen_ips:
             seen_ips.add(classified["ip"])
@@ -470,6 +510,7 @@ def parse_single_received_header(
             "timestamp_iso": None,
             "timestamp_epoch": None,
             "extracted_ips": [],
+            "anomalies": [],
             "trust_label": TRUST_UNTRUSTED_CLAIM,
             "parsing_status": PARSE_FAILED,
             "warnings": ["Received header is empty or not a valid string."],
@@ -574,6 +615,7 @@ def parse_single_received_header(
         "timestamp_iso": timestamp_iso,
         "timestamp_epoch": timestamp_epoch,
         "extracted_ips": extracted_ips,
+        "anomalies": [],
         "trust_label": trust_label,
         "parsing_status": parsing_status,
         "warnings": warnings,
@@ -750,6 +792,7 @@ def analyze_email_routing(
                     "version": classified_ip["version"],
                     "is_global": classified_ip["is_global"],
                     "is_private": classified_ip["is_private"],
+                    "is_documentation": classified_ip.get("is_documentation", False),
                     "is_loopback": classified_ip["is_loopback"],
                     "is_link_local": classified_ip["is_link_local"],
                     "is_multicast": classified_ip["is_multicast"],
@@ -799,7 +842,8 @@ def analyze_email_routing(
                 "as_organization": None,
                 "database_source": None,
                 "reason": (
-                    f"IP address is {ip_entry['ip_type_label']} (non-routable/private); "
+                    f"IP address is {ip_entry['ip_type_label']} "
+                    f"({'non-routable/private' if ip_entry['ip_type_label'] == 'private' else 'non-routable/special-purpose'}); "
                     "ineligible for public geolocation."
                 ),
             }
@@ -825,13 +869,18 @@ def analyze_email_routing(
     private_count = sum(1 for ip in unique_ips_list if not ip["is_eligible_for_geolocation"])
     geolocated_count = lookup_status_counts[LOOKUP_SUCCESS]
 
+    geo_init_error = getattr(provider, "_init_error", None) if isinstance(provider, OfflineGeoIPProvider) else None
     provider_name = (
         type(provider).__name__
         if not isinstance(provider, OfflineGeoIPProvider)
         else (
             "OfflineGeoIPProvider (MaxMind GeoLite2)"
-            if config.get("geoip_db_path")
-            else "OfflineGeoIPProvider (unconfigured)"
+            if (config.get("geoip_db_path") and not geo_init_error)
+            else (
+                "OfflineGeoIPProvider (unavailable)"
+                if geo_init_error and config.get("geoip_db_path")
+                else "OfflineGeoIPProvider (unconfigured)"
+            )
         )
     )
 
@@ -843,6 +892,7 @@ def analyze_email_routing(
         "countries_detected": sorted(countries_detected),
         "lookup_status_counts": lookup_status_counts,
         "provider_used": provider_name,
+        "geoip_init_error": geo_init_error,
         "forensic_disclaimer": (
             "IP geolocation reflects mail server infrastructure and network allocations, "
             "never the physical location of the human email sender."
@@ -879,7 +929,79 @@ def analyze_email_routing(
         ordering_notes = "No valid timestamps found in Received headers; chronological order approximated via reverse header order."
         global_warnings.append(ordering_notes)
 
-    # 8. Compile overall status
+    # 8. Evidence-Backed Routing Anomaly Indicators
+    # A. Chronological timestamp inversion (>60s skew tolerance: upstream hop claims time significantly newer than downstream)
+    for idx_a in range(len(hops)):
+        ep_a = hops[idx_a].get("timestamp_epoch")
+        if ep_a is None:
+            continue
+        for idx_b in range(idx_a + 1, len(hops)):
+            ep_b = hops[idx_b].get("timestamp_epoch")
+            if ep_b is None:
+                continue
+            if ep_b > ep_a + 60.0:
+                delta_s = int(round(ep_b - ep_a))
+                note = f"timestamp_inversion: Hop #{hops[idx_b]['index']} precedes Hop #{hops[idx_a]['index']} in headers but claims a timestamp {delta_s}s later"
+                if note not in hops[idx_b]["anomalies"]:
+                    hops[idx_b]["anomalies"].append(note)
+                warn = f"Routing timestamp inversion detected ({note})."
+                if warn not in global_warnings:
+                    global_warnings.append(warn)
+
+    # B. Private / non-global untrusted relay appearing after external public transit (rfc1918_after_public)
+    hop_by_idx = {h["index"]: h for h in hops}
+    saw_external_public = False
+    for c_idx in chronological_order:
+        hop = hop_by_idx.get(c_idx)
+        if not hop:
+            continue
+        ext_ips = hop.get("extracted_ips") or []
+        has_public = any(bool(ip.get("is_global")) for ip in ext_ips)
+        has_non_public = any(
+            ip.get("ip_type_label") in ("private", "loopback", "link_local")
+            for ip in ext_ips
+        )
+        if (
+            saw_external_public
+            and not has_public
+            and has_non_public
+            and hop.get("trust_label") != TRUST_VERIFIED_BY_CONFIGURED
+        ):
+            ip_list = ", ".join(str(ip.get("ip")) for ip in ext_ips if ip.get("ip"))
+            note = f"rfc1918_after_public: Private/local IP ({ip_list}) appears downstream of public relay without trusted boundary match"
+            if note not in hop["anomalies"]:
+                hop["anomalies"].append(note)
+            warn = f"Routing anomaly (rfc1918_after_public): Hop #{hop['index']} ({ip_list}) appears after external public transit."
+            if warn not in global_warnings:
+                global_warnings.append(warn)
+        if has_public:
+            saw_external_public = True
+
+    # C. Explicit relay loop / self-forwarding detection
+    seen_relay_pairs: set[tuple[str, str]] = set()
+    for hop in hops:
+        f_host = (hop.get("from_host") or "").strip("[]").lower()
+        b_host = (hop.get("by_host") or "").strip("[]").lower()
+        if f_host and b_host:
+            if f_host == b_host and f_host not in ("localhost", "127.0.0.1", "::1"):
+                note = f"routing_loop: Hop #{hop['index']} claims self-relay from '{f_host}' by '{b_host}'"
+                if note not in hop["anomalies"]:
+                    hop["anomalies"].append(note)
+                warn = f"Routing loop detected on Hop #{hop['index']} (self-relay host '{f_host}')."
+                if warn not in global_warnings:
+                    global_warnings.append(warn)
+            pair = (f_host, b_host)
+            if pair in seen_relay_pairs:
+                note = f"routing_loop: Duplicate relay pair ('{f_host}' -> '{b_host}') repeated in header chain"
+                if note not in hop["anomalies"]:
+                    hop["anomalies"].append(note)
+                warn = f"Routing loop detected: repeated relay pair '{f_host}' -> '{b_host}'."
+                if warn not in global_warnings:
+                    global_warnings.append(warn)
+            else:
+                seen_relay_pairs.add(pair)
+
+    # 9. Compile overall status
     has_failed = any(h["parsing_status"] == PARSE_FAILED for h in hops)
     if has_failed:
         analysis_status = PARSE_PARTIAL

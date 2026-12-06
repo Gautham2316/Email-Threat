@@ -1,0 +1,27 @@
+From: "Billing Operations" <billing@acme.example>
+To: accounting@acme.example
+Subject: Monthly Billing Reference Attachment
+Date: Tue, 01 Dec 2026 10:30:00 +0000
+Message-ID: <demo-attachment-mismatch-001@acme.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="SIH2026_DEMO_BOUNDARY"
+
+--SIH2026_DEMO_BOUNDARY
+Content-Type: text/plain; charset="utf-8"
+
+Hello Accounting Team,
+
+Please find the attached plain-text reference file for your review.
+
+Regards,
+Billing Operations
+
+--SIH2026_DEMO_BOUNDARY
+Content-Type: text/plain; charset="utf-8"; name="invoice.js"
+Content-Disposition: attachment; filename="invoice.js"
+
+Harmless plain-text demonstration fixture for SIH 2026 PS26106.
+No executable JavaScript, scripts, or malware are present in this payload.
+This file exists solely to demonstrate filename extension (.js) versus declared MIME type (text/plain) metadata detection.
+
+--SIH2026_DEMO_BOUNDARY--

@@ -162,6 +162,101 @@ class TestIPClassificationAndScopes(unittest.TestCase):
             res = classify_ip_address(bad_ip)
             self.assertIsNone(res)
 
+    def test_rfc_special_purpose_documentation_and_ipv6_scopes(self):
+        """Documentation, special-purpose reserved, private, loopback, link-local, and public ranges classify accurately."""
+        # RFC 5737 Documentation (TEST-NET-1/2/3) must NOT be classified as ordinary private or GeoIP eligible
+        for doc_ip in ("203.0.113.44", "198.51.100.10", "192.0.2.10"):
+            with self.subTest(doc_ip=doc_ip):
+                res = classify_ip_address(doc_ip)
+                self.assertIsNotNone(res)
+                self.assertEqual(res["ip_type_label"], "documentation")
+                self.assertTrue(res["is_documentation"])
+                self.assertTrue(res["is_reserved"])
+                self.assertFalse(res["is_private"])
+                self.assertFalse(res["is_global"])
+                self.assertFalse(res["is_eligible_for_geolocation"])
+
+        # RFC 1918 Private
+        priv = classify_ip_address("10.0.0.1")
+        self.assertEqual(priv["ip_type_label"], "private")
+        self.assertTrue(priv["is_private"])
+        self.assertFalse(priv["is_documentation"])
+        self.assertFalse(priv["is_eligible_for_geolocation"])
+
+        # Loopback & Link-local (must NOT falsely set is_private=True)
+        loop4 = classify_ip_address("127.0.0.1")
+        self.assertEqual(loop4["ip_type_label"], "loopback")
+        self.assertTrue(loop4["is_loopback"])
+        self.assertFalse(loop4["is_private"])
+        self.assertFalse(loop4["is_eligible_for_geolocation"])
+
+        ll4 = classify_ip_address("169.254.1.1")
+        self.assertEqual(ll4["ip_type_label"], "link_local")
+        self.assertTrue(ll4["is_link_local"])
+        self.assertFalse(ll4["is_private"])
+        self.assertFalse(ll4["is_eligible_for_geolocation"])
+
+        # Unspecified, CGNAT, Benchmarking, Multicast, Future-Reserved
+        unspec4 = classify_ip_address("0.0.0.0")
+        self.assertEqual(unspec4["ip_type_label"], "unspecified")
+        self.assertTrue(unspec4["is_unspecified"])
+        self.assertFalse(unspec4["is_private"])
+        self.assertFalse(unspec4["is_eligible_for_geolocation"])
+
+        for rsv_ip in ("100.64.0.1", "198.18.0.1", "192.0.0.1", "240.0.0.1"):
+            with self.subTest(reserved_ip=rsv_ip):
+                res = classify_ip_address(rsv_ip)
+                self.assertEqual(res["ip_type_label"], "reserved")
+                self.assertTrue(res["is_reserved"])
+                self.assertFalse(res["is_private"])
+                self.assertFalse(res["is_eligible_for_geolocation"])
+
+        mcast4 = classify_ip_address("224.0.0.1")
+        self.assertEqual(mcast4["ip_type_label"], "multicast")
+        self.assertTrue(mcast4["is_multicast"])
+        self.assertFalse(mcast4["is_global"])
+        self.assertFalse(mcast4["is_eligible_for_geolocation"])
+
+        # Globally routable IPv4
+        pub4 = classify_ip_address("93.184.216.34")
+        self.assertEqual(pub4["ip_type_label"], "public")
+        self.assertTrue(pub4["is_global"])
+        self.assertFalse(pub4["is_private"])
+        self.assertTrue(pub4["is_eligible_for_geolocation"])
+
+        # IPv6 special & global scopes
+        loop6 = classify_ip_address("::1")
+        self.assertEqual(loop6["ip_type_label"], "loopback")
+        self.assertFalse(loop6["is_private"])
+        self.assertFalse(loop6["is_eligible_for_geolocation"])
+
+        ll6 = classify_ip_address("fe80::1")
+        self.assertEqual(ll6["ip_type_label"], "link_local")
+        self.assertFalse(ll6["is_private"])
+        self.assertFalse(ll6["is_eligible_for_geolocation"])
+
+        doc6 = classify_ip_address("2001:db8::1")
+        self.assertEqual(doc6["ip_type_label"], "documentation")
+        self.assertTrue(doc6["is_documentation"])
+        self.assertTrue(doc6["is_reserved"])
+        self.assertFalse(doc6["is_private"])
+        self.assertFalse(doc6["is_eligible_for_geolocation"])
+
+        ula6 = classify_ip_address("fd00::1")
+        self.assertEqual(ula6["ip_type_label"], "private")
+        self.assertTrue(ula6["is_private"])
+        self.assertFalse(ula6["is_eligible_for_geolocation"])
+
+        pub6 = classify_ip_address("2001:4860:4860::8888")
+        self.assertEqual(pub6["ip_type_label"], "public")
+        self.assertTrue(pub6["is_global"])
+        self.assertTrue(pub6["is_eligible_for_geolocation"])
+
+        mapped_doc = classify_ip_address("::ffff:203.0.113.44")
+        self.assertEqual(mapped_doc["ip_type_label"], "documentation")
+        self.assertFalse(mapped_doc["is_private"])
+        self.assertFalse(mapped_doc["is_eligible_for_geolocation"])
+
 
 class TestIPExtractionAndDeduplication(unittest.TestCase):
     """Test extracting candidate IPs from messy headers and deduplicating them."""
@@ -593,6 +688,66 @@ class TestReportSchemaAndJSONSerialization(unittest.TestCase):
         self.assertTrue(
             any("physical location" in d.lower() for d in report["evidence_limitations"])
         )
+
+    def test_bare_compressed_and_ipv4_embedded_ipv6_extraction(self):
+        """Bare/compressed IPv6 and IPv4-embedded IPv6 addresses extract cleanly without splitting."""
+        bare_loop = extract_and_classify_ips("from ::1 by mx.example.com")
+        self.assertEqual([i["ip"] for i in bare_loop], ["::1"])
+        self.assertTrue(bare_loop[0]["is_loopback"])
+
+        bare_comp = extract_and_classify_ips("from 2001:4860:4860:: by mx.example.com")
+        self.assertEqual([i["ip"] for i in bare_comp], ["2001:4860:4860::"])
+        self.assertEqual(bare_comp[0]["version"], 6)
+        self.assertTrue(bare_comp[0]["is_global"])
+
+        mapped = extract_and_classify_ips("from ::ffff:192.0.2.1 by mx.example.com")
+        self.assertEqual([i["ip"] for i in mapped], ["::ffff:192.0.2.1"])
+        self.assertEqual(mapped[0]["version"], 6)
+
+        embedded = extract_and_classify_ips("from 2001:db8::192.0.2.1 by mx.example.com")
+        self.assertEqual([i["ip"] for i in embedded], ["2001:db8::c000:201"])
+        self.assertEqual(embedded[0]["version"], 6)
+
+        scoped = extract_and_classify_ips("from [IPv6:fe80::1%eth0] by mx.example.com")
+        self.assertEqual(len(scoped), 1)
+        self.assertTrue(scoped[0]["ip"].startswith("fe80::1"))
+        self.assertTrue(scoped[0]["is_link_local"])
+
+    def test_evidence_backed_routing_anomalies_and_missing_geoip_provider_status(self):
+        """Timestamp inversion, rfc1918_after_public, relay loops, and missing GeoIP DB are accurately reported."""
+        # 1. Timestamp inversion: Hop 1 claims timestamp 3600s later than Hop 0
+        inv_headers = [
+            "from relay2 ([93.184.216.34]) by mx.victim.com; Mon, 20 Oct 2026 10:00:00 +0000",
+            "from relay1 ([151.101.1.69]) by relay2; Mon, 20 Oct 2026 11:00:00 +0000",
+        ]
+        inv_rep = analyze_email_routing(inv_headers)
+        self.assertTrue(inv_rep["anomalies_detected"])
+        self.assertTrue(any("timestamp_inversion" in a for a in inv_rep["hops"][1]["anomalies"]))
+
+        # 2. Private RFC1918 relay downstream of earlier external public relay (without trusted match)
+        rfc_headers = [
+            "from private-hop ([10.0.0.5]) by untrusted.gateway.example; Mon, 20 Oct 2026 10:05:00 +0000",
+            "from public-sender ([93.184.216.34]) by private-hop; Mon, 20 Oct 2026 10:00:00 +0000",
+        ]
+        rfc_rep = analyze_email_routing(rfc_headers)
+        self.assertTrue(rfc_rep["anomalies_detected"])
+        self.assertTrue(any("rfc1918_after_public" in a for a in rfc_rep["hops"][0]["anomalies"]))
+
+        # 3. Explicit relay loop
+        loop_headers = [
+            "from relay.loop.example ([93.184.216.34]) by relay.loop.example; Mon, 20 Oct 2026 10:05:00 +0000",
+        ]
+        loop_rep = analyze_email_routing(loop_headers)
+        self.assertTrue(loop_rep["anomalies_detected"])
+        self.assertTrue(any("routing_loop" in a for a in loop_rep["hops"][0]["anomalies"]))
+
+        # 4. Missing GeoIP DB reports unavailable provider & init error
+        miss_geo = analyze_email_routing(
+            ["from mail.example ([93.184.216.34]) by mx.example; Mon, 20 Oct 2026 10:00:00 +0000"],
+            config={"geoip_db_path": "C:/nonexistent/GeoLite2-City.mmdb"},
+        )
+        self.assertEqual(miss_geo["geolocation_summary"]["provider_used"], "OfflineGeoIPProvider (unavailable)")
+        self.assertIsNotNone(miss_geo["geolocation_summary"]["geoip_init_error"])
 
 
 if __name__ == "__main__":

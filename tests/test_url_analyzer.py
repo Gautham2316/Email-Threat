@@ -413,6 +413,42 @@ class TestNetworkSafetyGuarantees(unittest.TestCase):
         self.assertFalse(mock_urlopen.called)
         self.assertEqual(report["total_urls_analyzed"], 5)
 
+    def test_url_ip_host_classification_matches_shared_rfc_semantics(self):
+        """URL analyzer uses shared RFC IP classification so documentation/reserved/special blocks are not labeled private."""
+        cases = [
+            ("http://198.51.100.24/login", "documentation", False, True, False, "IP_HOST_DOCUMENTATION"),
+            ("http://203.0.113.44/login", "documentation", False, True, False, "IP_HOST_DOCUMENTATION"),
+            ("http://192.0.2.10/login", "documentation", False, True, False, "IP_HOST_DOCUMENTATION"),
+            ("http://10.0.0.1/admin", "private", True, False, False, "IP_HOST_LOCAL_PRIVATE"),
+            ("http://127.0.0.1/status", "loopback", False, False, False, "IP_HOST_LOCAL_PRIVATE"),
+            ("http://169.254.1.1/meta", "link_local", False, False, False, "IP_HOST_LOCAL_PRIVATE"),
+            ("http://93.184.216.34/portal", "public", False, False, True, "IP_HOST_GLOBAL"),
+            ("http://100.64.0.1/gateway", "reserved", False, False, False, "IP_HOST_RESERVED"),
+            ("http://224.0.0.1/stream", "multicast", False, False, False, "IP_HOST_MULTICAST"),
+            ("http://[2001:db8::1]/login", "documentation", False, True, False, "IP_HOST_DOCUMENTATION"),
+            ("http://[fd00::1]/login", "private", True, False, False, "IP_HOST_LOCAL_PRIVATE"),
+            ("http://[::1]/login", "loopback", False, False, False, "IP_HOST_LOCAL_PRIVATE"),
+            ("http://[fe80::1]/login", "link_local", False, False, False, "IP_HOST_LOCAL_PRIVATE"),
+            ("http://[2001:4860:4860::8888]/login", "public", False, False, True, "IP_HOST_GLOBAL"),
+            ("http://[::ffff:198.51.100.24]/login", "documentation", False, True, False, "IP_HOST_DOCUMENTATION"),
+        ]
+        for target_url, expected_scope, exp_priv, exp_doc, exp_geo, exp_ind_id in cases:
+            with self.subTest(url=target_url):
+                rep = analyze_urls(target_url)
+                res = rep["results"][0]
+                ip_lit = res["ip_literal"]
+                self.assertTrue(res["is_ip_literal"])
+                self.assertEqual(ip_lit["ip_type_label"], expected_scope)
+                self.assertEqual(ip_lit["is_private"], exp_priv)
+                self.assertEqual(ip_lit["is_documentation"], exp_doc)
+                self.assertEqual(ip_lit["is_eligible_for_geolocation"], exp_geo)
+                ind_ids = [ind["id"] for ind in res["indicators"]]
+                self.assertIn(exp_ind_id, ind_ids)
+                if expected_scope == "documentation":
+                    self.assertNotIn("IP_HOST_LOCAL_PRIVATE", ind_ids)
+                if expected_scope == "multicast":
+                    self.assertNotIn("IP_HOST_GLOBAL", ind_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

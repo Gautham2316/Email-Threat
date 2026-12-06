@@ -43,10 +43,12 @@ from typing import Any, Optional
 
 import reportlab
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.pdfgen import canvas
 from reportlab.platypus import (
+    CondPageBreak,
     HRFlowable,
     KeepTogether,
     PageBreak,
@@ -163,19 +165,87 @@ class NumberedCanvas(canvas.Canvas):
 # TEXT SANITIZATION & STYLING HELPERS
 # ===========================================================================
 
-def _safe_xml(val: Any, max_len: int = 400) -> str:
+def _mask_bec_pii_text(val: Any) -> str:
+    """Mask full email local-parts in BEC report strings while keeping domains readable."""
+    s = str(val or "").strip()
+    return re.sub(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b", r"[redacted]@\1", s)
+
+
+def _safe_xml(val: Any, max_len: Optional[int] = 400) -> str:
     """
     Safely sanitize untrusted text for ReportLab Paragraph XML parsing.
-    Escapes &, <, >, quotes, truncates excessive length, and preserves line breaks.
+    Escapes &, <, >, quotes, optionally bounds excessive length, and preserves line breaks.
     """
     if val is None:
         return "<i>N/A</i>"
     s = str(val).strip()
     if not s:
         return "<i>N/A</i>"
-    if len(s) > max_len:
+    if max_len is not None and len(s) > max_len:
         s = s[:max_len] + " ... [truncated]"
     return html.escape(s).replace("\n", "<br/>")
+
+
+def _extract_ai_banner_summary(ai_data: Optional[dict[str, Any]]) -> dict[str, str]:
+    """Extract clean AI classification telemetry for executive comparison without altering scores."""
+    if not ai_data or not isinstance(ai_data, dict):
+        return {
+            "verdict": "NOT EVALUATED",
+            "confidence_text": "N/A",
+            "status_note": "No AI model classification payload provided.",
+        }
+    classification = ai_data.get("classification") if isinstance(ai_data.get("classification"), dict) else {}
+    model_meta = ai_data.get("model_metadata") if isinstance(ai_data.get("model_metadata"), dict) else {}
+    verdict = (
+        ai_data.get("verdict")
+        or ai_data.get("semantic_verdict")
+        or classification.get("semantic_verdict")
+        or "unknown"
+    )
+    confidence = ai_data.get("confidence")
+    if confidence is None:
+        confidence = ai_data.get("probability")
+    if confidence is None:
+        confidence = classification.get("confidence")
+
+    model_status = (
+        model_meta.get("model_status")
+        or ai_data.get("model_status")
+        or ai_data.get("analysis_status")
+        or "unknown"
+    )
+    if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+        conf_pct = f"{float(confidence) * 100:.2f}%" if float(confidence) <= 1.0 else f"{confidence}%"
+    else:
+        conf_pct = "N/A"
+    return {
+        "verdict": str(verdict).upper(),
+        "confidence_text": conf_pct,
+        "status_note": f"Model status: {model_status}. Internal softmax output only; not calibrated probability (see Section 6).",
+    }
+
+
+def _add_section_header(
+    story: list[Any],
+    title: str,
+    styles: dict[str, ParagraphStyle],
+    *,
+    min_space: float = 110.0,
+) -> None:
+    """Emit a section header guarded against bottom-of-page orphaning."""
+    if min_space > 0:
+        story.append(CondPageBreak(min_space))
+    story.append(Paragraph(title, styles["SectionHeader"]))
+
+
+def _alternating_row_commands(num_rows: int, start_row: int = 1, end_row: Optional[int] = None) -> list[tuple[Any, ...]]:
+    """Return subtle alternating row shading commands for multi-row tables."""
+    stop = num_rows if end_row is None else min(end_row, num_rows)
+    cmds: list[tuple[Any, ...]] = []
+    for row_idx in range(start_row, stop):
+        if row_idx % 2 == 0:
+            cmds.append(("BACKGROUND", (0, row_idx), (-1, row_idx), COLOR_BG_CARD))
+    return cmds
 
 
 def _defang_text(url_str: str) -> str:
@@ -194,8 +264,8 @@ def _create_styles() -> dict[str, ParagraphStyle]:
             "DocTitle",
             parent=styles["Normal"],
             fontName="Helvetica-Bold",
-            fontSize=16,
-            leading=20,
+            fontSize=15.5,
+            leading=19,
             textColor=COLOR_NAVY,
             spaceAfter=2,
         ),
@@ -203,17 +273,17 @@ def _create_styles() -> dict[str, ParagraphStyle]:
             "DocSubtitle",
             parent=styles["Normal"],
             fontName="Helvetica",
-            fontSize=8.5,
-            leading=11,
+            fontSize=8.0,
+            leading=11.0,
             textColor=COLOR_SLATE_MID,
-            spaceAfter=8,
+            spaceAfter=6,
         ),
         "SectionHeader": ParagraphStyle(
             "SecHeader",
             parent=styles["Normal"],
             fontName="Helvetica-Bold",
-            fontSize=10.5,
-            leading=13,
+            fontSize=10.0,
+            leading=13.5,
             textColor=COLOR_NAVY,
             spaceBefore=8,
             spaceAfter=4,
@@ -224,7 +294,7 @@ def _create_styles() -> dict[str, ParagraphStyle]:
             parent=styles["Normal"],
             fontName="Helvetica-Bold",
             fontSize=8.5,
-            leading=11,
+            leading=11.5,
             textColor=COLOR_SLATE_DARK,
             spaceBefore=4,
             spaceAfter=2,
@@ -234,96 +304,177 @@ def _create_styles() -> dict[str, ParagraphStyle]:
             "DocBody",
             parent=styles["Normal"],
             fontName="Helvetica",
-            fontSize=7.5,
-            leading=10,
+            fontSize=8.0,
+            leading=11.0,
             textColor=COLOR_SLATE_DARK,
+        ),
+        "BodyKeepNext": ParagraphStyle(
+            "DocBodyKeepNext",
+            parent=styles["Normal"],
+            fontName="Helvetica",
+            fontSize=8.0,
+            leading=11.0,
+            textColor=COLOR_SLATE_DARK,
+            keepWithNext=True,
         ),
         "BodyBold": ParagraphStyle(
             "DocBodyBold",
             parent=styles["Normal"],
             fontName="Helvetica-Bold",
-            fontSize=7.5,
-            leading=10,
+            fontSize=8.0,
+            leading=11.0,
             textColor=COLOR_SLATE_DARK,
         ),
         "Caption": ParagraphStyle(
             "DocCaption",
             parent=styles["Normal"],
             fontName="Helvetica-Oblique",
-            fontSize=6.5,
-            leading=8.5,
+            fontSize=6.8,
+            leading=9.2,
             textColor=COLOR_SLATE_LIGHT,
         ),
         "Mono": ParagraphStyle(
             "DocMono",
             parent=styles["Normal"],
             fontName="Courier",
-            fontSize=6.5,
-            leading=8.5,
+            fontSize=6.8,
+            leading=9.2,
             textColor=COLOR_SLATE_DARK,
         ),
         "MonoSmall": ParagraphStyle(
             "DocMonoSmall",
             parent=styles["Normal"],
             fontName="Courier",
-            fontSize=5.5,
-            leading=7.5,
+            fontSize=6.0,
+            leading=8.2,
             textColor=COLOR_SLATE_DARK,
         ),
         "TableCell": ParagraphStyle(
             "TCell",
             parent=styles["Normal"],
             fontName="Helvetica",
-            fontSize=6.5,
-            leading=8.5,
+            fontSize=6.4,
+            leading=8.8,
+            textColor=COLOR_SLATE_DARK,
+        ),
+        "TableCellCenter": ParagraphStyle(
+            "TCellCenter",
+            parent=styles["Normal"],
+            fontName="Helvetica",
+            fontSize=6.4,
+            leading=8.8,
+            alignment=TA_CENTER,
+            textColor=COLOR_SLATE_DARK,
+        ),
+        "TableCellRight": ParagraphStyle(
+            "TCellRight",
+            parent=styles["Normal"],
+            fontName="Helvetica",
+            fontSize=6.4,
+            leading=8.8,
+            alignment=TA_RIGHT,
             textColor=COLOR_SLATE_DARK,
         ),
         "TableCellBold": ParagraphStyle(
             "TCellBold",
             parent=styles["Normal"],
             fontName="Helvetica-Bold",
-            fontSize=6.5,
-            leading=8.5,
+            fontSize=6.4,
+            leading=8.8,
             textColor=COLOR_SLATE_DARK,
+        ),
+        "TableCellBoldCenter": ParagraphStyle(
+            "TCellBoldCenter",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=6.4,
+            leading=8.8,
+            alignment=TA_CENTER,
+            textColor=COLOR_SLATE_DARK,
+        ),
+        "TableCellBoldRight": ParagraphStyle(
+            "TCellBoldRight",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=6.4,
+            leading=8.8,
+            alignment=TA_RIGHT,
+            textColor=COLOR_SLATE_DARK,
+        ),
+        "TableCellBoldKeepNext": ParagraphStyle(
+            "TCellBoldKeepNext",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=6.4,
+            leading=8.8,
+            textColor=COLOR_SLATE_DARK,
+            keepWithNext=True,
         ),
         "TableHeader": ParagraphStyle(
             "THeader",
             parent=styles["Normal"],
             fontName="Helvetica-Bold",
-            fontSize=6.5,
-            leading=8.5,
+            fontSize=6.8,
+            leading=9.2,
             textColor=COLOR_WHITE,
+        ),
+        "TableHeaderCenter": ParagraphStyle(
+            "THeaderCenter",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=6.8,
+            leading=9.2,
+            alignment=TA_CENTER,
+            textColor=COLOR_WHITE,
+        ),
+        "TableHeaderRight": ParagraphStyle(
+            "THeaderRight",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=6.8,
+            leading=9.2,
+            alignment=TA_RIGHT,
+            textColor=COLOR_WHITE,
+        ),
+        "BannerScore": ParagraphStyle(
+            "BannerScore",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=20,
+            leading=24,
+            textColor=COLOR_WHITE,
+            spaceAfter=2,
         ),
         "BannerTitle": ParagraphStyle(
             "BannerT",
             parent=styles["Normal"],
             fontName="Helvetica-Bold",
-            fontSize=12,
-            leading=14,
+            fontSize=7.5,
+            leading=10,
             textColor=COLOR_WHITE,
         ),
         "BannerSub": ParagraphStyle(
             "BannerS",
             parent=styles["Normal"],
             fontName="Helvetica",
-            fontSize=8,
-            leading=10,
+            fontSize=8.5,
+            leading=12,
             textColor=COLOR_WHITE,
         ),
         "CaveatBox": ParagraphStyle(
             "Caveat",
             parent=styles["Normal"],
             fontName="Helvetica-Oblique",
-            fontSize=6.5,
-            leading=8.5,
-            textColor=colors.HexColor("#7c2d12"), # Warm amber/brown
+            fontSize=6.8,
+            leading=9.5,
+            textColor=colors.HexColor("#7c2d12"),
         ),
         "Disclaimer": ParagraphStyle(
             "DocDisclaimer",
             parent=styles["Normal"],
             fontName="Helvetica-Oblique",
-            fontSize=6.5,
-            leading=8.5,
+            fontSize=6.8,
+            leading=9.0,
             textColor=COLOR_SLATE_LIGHT,
         ),
     }
@@ -342,14 +493,15 @@ def _build_header_card(
     risk_level: str,
     verdict_title: str,
     styles: dict[str, ParagraphStyle],
+    *,
+    ai_data: Optional[dict[str, Any]] = None,
 ) -> list[Any]:
-    """Top-level document title, case metadata, and executive verdict banner."""
+    """Top-level document title, case metadata, verdict banner, and composite vs AI distinction strip."""
     story: list[Any] = []
 
-    # Title block
     title_text = "FORENSIC EMAIL THREAT INTELLIGENCE REPORT"
     case_label = f"CASE / REFERENCE ID: <b>{_safe_xml(case_id or 'NOT SPECIFIED')}</b>"
-    time_label = f"ANALYSIS TIMESTAMP: <b>{_safe_xml(generated_at)}</b> | ENGINE VERSION: <b>v{REPORT_GENERATOR_VERSION}</b>"
+    time_label = f"ANALYSIS TIMESTAMP: <b>{_safe_xml(generated_at)}</b><br/>ENGINE VERSION: <b>v{REPORT_GENERATOR_VERSION}</b>"
 
     header_table_data = [
         [
@@ -357,48 +509,78 @@ def _build_header_card(
             Paragraph(f"<para align='right'>{case_label}<br/>{time_label}</para>", styles["Subtitle"]),
         ]
     ]
-    header_table = Table(header_table_data, colWidths=[320, 220])
+    header_table = Table(header_table_data, colWidths=[315, 225])
     header_table.setStyle(
         TableStyle([
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("LEFTPADDING", (0, 0), (-1, -1), 0),
             ("RIGHTPADDING", (0, 0), (-1, -1), 0),
             ("TOPPADDING", (0, 0), (-1, -1), 0),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
         ])
     )
     story.append(header_table)
     story.append(HRFlowable(width="100%", thickness=1.5, color=COLOR_NAVY, spaceBefore=2, spaceAfter=6))
 
-    # Executive Verdict Banner (Color-coded based on risk level)
+    # Executive Verdict Banner (Composite Risk Score clearly separated from Verdict & AI Classification)
     accent_color = RISK_COLORS.get(risk_level.lower(), COLOR_SLATE_MID)
     score_display = f"{risk_score} / 100"
     level_display = risk_level.upper()
 
-    banner_left = Paragraph(
-        f"<font size=22><b>{score_display}</b></font><br/>"
-        f"<b>COMPOSITE THREAT SCORE</b>",
-        styles["BannerTitle"],
-    )
+    banner_left = [
+        Paragraph(score_display, styles["BannerScore"]),
+        Paragraph("COMPOSITE RISK SCORE", styles["BannerTitle"]),
+    ]
     banner_right = Paragraph(
         f"<b>VERDICT: {_safe_xml(verdict_title)}</b><br/>"
-        f"THREAT CLASSIFICATION: <b>{level_display} RISK</b>",
+        f"ASSIGNED THREAT TIER: <b>{level_display} RISK</b>",
         styles["BannerSub"],
     )
 
-    banner_table = Table([[banner_left, banner_right]], colWidths=[140, 400])
+    banner_table = Table([[banner_left, banner_right]], colWidths=[150, 390])
     banner_table.setStyle(
         TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), accent_color),
+            ("BACKGROUND", (0, 0), (0, 0), accent_color),
+            ("BACKGROUND", (1, 0), (1, 0), COLOR_SLATE_DARK),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("TOPPADDING", (0, 0), (-1, -1), 6),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 8),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
             ("LEFTPADDING", (0, 0), (-1, -1), 10),
             ("RIGHTPADDING", (0, 0), (-1, -1), 10),
         ])
     )
     story.append(banner_table)
-    story.append(Spacer(1, 6))
+
+    # Metric Distinction Strip: Five-Pillar Composite Score vs. Single-Pillar AI Semantic Output
+    ai_summary = _extract_ai_banner_summary(ai_data)
+    distinction_rows = [[
+        Paragraph(
+            f"<b>Five-Pillar Composite Risk Score:</b> <b>{_safe_xml(score_display)}</b> ({_safe_xml(level_display)} RISK)<br/>"
+            "<font size=6 color='#475569'>Weighted aggregate of Auth (35), URLs (35), AI (25), Routing (15), Attachments (35).</font>",
+            styles["TableCell"],
+        ),
+        Paragraph(
+            f"<b>AI Semantic Classifier (Pillar 3):</b> <b>{_safe_xml(ai_summary['verdict'])}</b> "
+            f"(Softmax: <b>{_safe_xml(ai_summary['confidence_text'])}</b>)<br/>"
+            f"<font size=6 color='#475569'>{_safe_xml(ai_summary['status_note'], max_len=160)}</font>",
+            styles["TableCell"],
+        ),
+    ]]
+    distinction_table = Table(distinction_rows, colWidths=[270, 270])
+    distinction_table.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), COLOR_BG_CARD),
+            ("BOX", (0, 0), (-1, -1), 0.75, COLOR_BORDER),
+            ("LINEBEFORE", (1, 0), (1, -1), 0.75, COLOR_BORDER),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ])
+    )
+    story.append(distinction_table)
+    story.append(Spacer(1, 8))
 
     return story
 
@@ -406,8 +588,11 @@ def _build_header_card(
 def _build_executive_summary_box(
     summary_text: str,
     styles: dict[str, ParagraphStyle],
+    ai_data: Optional[dict[str, Any]] = None,
+    risk_data: Optional[dict[str, Any]] = None,
+    bec_data: Optional[dict[str, Any]] = None,
 ) -> list[Any]:
-    """Executive summary narrative callout."""
+    """Executive summary narrative callout, plus indicator discrepancy alert when warranted."""
     story: list[Any] = []
     story.append(Paragraph("EXECUTIVE FORENSIC SUMMARY", styles["SectionHeader"]))
 
@@ -424,6 +609,93 @@ def _build_executive_summary_box(
         ])
     )
     story.append(card_table)
+
+    # Surface clear discrepancy guidance when AI flags phishing while composite score stays LOW/NONE (<= 39)
+    if isinstance(ai_data, dict) and isinstance(risk_data, dict):
+        comp_score = _safe_composite_score(risk_data.get("risk_score"))
+        ai_cls = ai_data.get("classification") if isinstance(ai_data.get("classification"), dict) else {}
+        ai_verdict = str(
+            ai_data.get("verdict")
+            or ai_data.get("semantic_verdict")
+            or ai_cls.get("semantic_verdict")
+            or "unknown"
+        ).strip().lower()
+        ai_conf = ai_data.get("confidence")
+        if ai_conf is None:
+            ai_conf = ai_cls.get("confidence")
+        if comp_score is not None and comp_score <= 39 and ai_verdict == "phishing":
+            conf_str = (
+                f"{float(ai_conf) * 100:.2f}%"
+                if isinstance(ai_conf, (int, float)) and not isinstance(ai_conf, bool)
+                else "N/A"
+            )
+            level_str = str(risk_data.get("risk_level") or "low").upper()
+            notice_text = (
+                f"<b>Analyst Review Notice (Indicator Discrepancy):</b> The AI NLP classifier flagged "
+                f"<b>PHISHING</b> (internal softmax score {_safe_xml(conf_str)}), whereas the five-pillar "
+                f"composite score is <b>{comp_score}/100 ({_safe_xml(level_str)})</b> because Pillar 3 is "
+                f"capped at 25 points and corroborating technical indicators were limited. A LOW composite "
+                f"score does not confirm safety, and softmax confidence is not calibrated probability; "
+                f"escalate for manual social-engineering review."
+            )
+            story.append(Spacer(1, 4))
+            notice_table = Table([[Paragraph(notice_text, styles["CaveatBox"])]], colWidths=[USABLE_WIDTH])
+            notice_table.setStyle(
+                TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#fffbeb")),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#f59e0b")),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ])
+            )
+            story.append(notice_table)
+
+    # Surface independent BEC escalation or unavailable callout without altering composite scores
+    if isinstance(bec_data, dict) and bec_data:
+        bec_status = str(bec_data.get("analysis_status") or "unavailable").strip().lower()
+        bec_level = str(bec_data.get("bec_risk_level") or "unavailable").strip().lower()
+        bec_avail = bec_status == "completed" and bec_level != "unavailable"
+        bec_esc = bool(bec_data.get("escalation_recommended")) if bec_avail else False
+        if not bec_avail:
+            bec_box_text = (
+                "<b>Independent BEC Assessment: UNAVAILABLE</b> — Behavioral BEC evaluation did not complete "
+                "or returned incomplete data. Absence of BEC findings does not confirm safety from impersonation or "
+                "payment fraud. (Findings are evaluated outside the five-pillar composite risk score.)"
+            )
+            bec_bg = colors.HexColor("#fffbeb")
+            bec_border = colors.HexColor("#f59e0b")
+        elif bec_esc or bec_level in ("medium", "high"):
+            pats = bec_data.get("detected_patterns") if isinstance(bec_data.get("detected_patterns"), list) else []
+            pat_str = ", ".join(str(p) for p in pats if p) or "BEC heuristics triggered"
+            bec_box_text = (
+                f"<b>Independent BEC Assessment: {_safe_xml(bec_level.upper())} RISK — "
+                "ANALYST ESCALATION RECOMMENDED</b><br/>"
+                f"Detected BEC patterns: <b>{_safe_xml(_mask_bec_pii_text(pat_str), max_len=240)}</b>. "
+                "Independent BEC assessment: findings are not added to the five-pillar composite risk score; "
+                "verify financial or sensitive requests out-of-band."
+            )
+            bec_bg = colors.HexColor("#fef2f2") if bec_level == "high" else colors.HexColor("#fffbeb")
+            bec_border = COLOR_CRITICAL if bec_level == "high" else colors.HexColor("#f59e0b")
+        else:
+            bec_box_text = ""
+
+        if bec_box_text:
+            story.append(Spacer(1, 4))
+            bec_callout = Table([[Paragraph(bec_box_text, styles["CaveatBox"])]], colWidths=[USABLE_WIDTH])
+            bec_callout.setStyle(
+                TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, -1), bec_bg),
+                    ("BOX", (0, 0), (-1, -1), 0.75, bec_border),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ])
+            )
+            story.append(bec_callout)
+
     story.append(Spacer(1, 6))
     return story
 
@@ -434,7 +706,7 @@ def _build_metadata_section(
 ) -> list[Any]:
     """Email headers and file integrity identification."""
     story: list[Any] = []
-    story.append(Paragraph("1. EMAIL ARTIFACT & MESSAGE METADATA", styles["SectionHeader"]))
+    _add_section_header(story, "1. EMAIL ARTIFACT & MESSAGE METADATA", styles, min_space=110)
 
     if not email_data or not isinstance(email_data, dict):
         story.append(Paragraph("<i>No parsed email artifact metadata provided.</i>", styles["Body"]))
@@ -514,21 +786,21 @@ def _build_metadata_section(
         ],
     ]
 
-    meta_table = Table(meta_rows, colWidths=[70, 200, 100, 170])
+    meta_table = Table(meta_rows, colWidths=[72, 198, 102, 168])
     meta_table.setStyle(
         TableStyle([
             ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
             ("BACKGROUND", (0, 0), (0, -1), COLOR_BG_ALT),
             ("BACKGROUND", (2, 0), (2, -1), COLOR_BG_ALT),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-            ("LEFTPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
         ])
     )
     story.append(meta_table)
-    story.append(Spacer(1, 6))
+    story.append(Spacer(1, 8))
     return story
 
 
@@ -536,9 +808,9 @@ def _build_pillars_summary_table(
     risk_data: dict[str, Any],
     styles: dict[str, ParagraphStyle],
 ) -> list[Any]:
-    """Summary table of the 4 forensic risk pillars and their budget allocations."""
+    """Summary table of the 5 forensic risk pillars and their budget allocations."""
     story: list[Any] = []
-    story.append(Paragraph("2. FOUR-PILLAR THREAT VECTOR BREAKDOWN", styles["SectionHeader"]))
+    _add_section_header(story, "2. FIVE-PILLAR THREAT VECTOR BREAKDOWN", styles, min_space=135)
 
     pillar_data = risk_data.get("pillar_scores") if isinstance(risk_data, dict) else {}
     if not isinstance(pillar_data, dict):
@@ -546,12 +818,12 @@ def _build_pillars_summary_table(
 
     headers = [
         Paragraph("Forensic Pillar Vector", styles["TableHeader"]),
-        Paragraph("Capped Score", styles["TableHeader"]),
-        Paragraph("Budget Cap", styles["TableHeader"]),
-        Paragraph("Pre-Cap<br/>(Dampened)", styles["TableHeader"]),
-        Paragraph("Cap Reduction", styles["TableHeader"]),
-        Paragraph("Signals Count", styles["TableHeader"]),
-        Paragraph("Analysis Status", styles["TableHeader"]),
+        Paragraph("Capped Score", styles["TableHeaderRight"]),
+        Paragraph("Budget Cap", styles["TableHeaderRight"]),
+        Paragraph("Pre-Cap<br/>(Dampened)", styles["TableHeaderRight"]),
+        Paragraph("Cap Reduction", styles["TableHeaderRight"]),
+        Paragraph("Signals Count", styles["TableHeaderRight"]),
+        Paragraph("Analysis Status", styles["TableHeaderCenter"]),
     ]
     rows = [headers]
 
@@ -560,9 +832,8 @@ def _build_pillars_summary_table(
         ("url_threats", "2. URL & Link Threat Heuristics"),
         ("ai_content_analysis", "3. AI Semantic & Phishing Intent Analysis"),
         ("routing_transport", "4. Routing Transport & Network Topology"),
+        ("attachment_threats", "5. Attachment Threat Heuristics"),
     ]
-    if "attachment_threats" in pillar_data:
-        pillar_labels.append(("attachment_threats", "5. Attachment Threat Heuristics"))
 
     total_capped = 0
     total_budget = 0
@@ -572,8 +843,20 @@ def _build_pillars_summary_table(
     totals_verifiable = True
 
     for key, label in pillar_labels:
-        info = pillar_data.get(key, {})
-        if not isinstance(info, dict):
+        raw_info = pillar_data.get(key)
+        if raw_info is None and key == "attachment_threats" and len(pillar_data) > 0:
+            # Preserve valid totals for legacy 4-key synthetic risk dicts while rendering all 5 rows.
+            info: dict[str, Any] = {
+                "score": 0,
+                "max_possible": 35,
+                "uncapped_dampened_score": 0,
+                "cap_reduction": 0,
+                "signals_count": 0,
+                "status": "not_evaluated",
+            }
+        elif isinstance(raw_info, dict):
+            info = raw_info
+        else:
             info = {}
         score = _safe_numeric_score(info.get("score"))
         max_b = _safe_numeric_score(info.get("max_possible"))
@@ -600,12 +883,12 @@ def _build_pillars_summary_table(
 
         rows.append([
             Paragraph(f"<b>{_safe_xml(label)}</b>", styles["TableCellBold"]),
-            Paragraph(f"<b>{score if row_valid else 'Unavailable'}</b>", styles["TableCellBold"]),
-            Paragraph(f"{max_b if row_valid else 'Unavailable'}", styles["TableCell"]),
-            Paragraph(f"{uncapped if row_valid else 'Unavailable'}", styles["TableCell"]),
-            Paragraph(f"-{cap_red}" if row_valid and cap_red is not None and cap_red > 0 else ("0" if row_valid else "Unavailable"), styles["TableCell"]),
-            Paragraph(f"{sig_cnt if row_valid else 'Unavailable'}", styles["TableCell"]),
-            Paragraph(_safe_xml(status), styles["TableCell"]),
+            Paragraph(f"<b>{score if row_valid else 'Unavailable'}</b>", styles["TableCellBoldRight"]),
+            Paragraph(f"{max_b if row_valid else 'Unavailable'}", styles["TableCellRight"]),
+            Paragraph(f"{uncapped if row_valid else 'Unavailable'}", styles["TableCellRight"]),
+            Paragraph(f"-{cap_red}" if row_valid and cap_red is not None and cap_red > 0 else ("0" if row_valid else "Unavailable"), styles["TableCellRight"]),
+            Paragraph(f"{sig_cnt if row_valid else 'Unavailable'}", styles["TableCellRight"]),
+            Paragraph(_safe_xml(status), styles["TableCellCenter"]),
         ])
 
     # Totals Row
@@ -615,29 +898,31 @@ def _build_pillars_summary_table(
         total_displays = ("Unavailable",) * 5
     rows.append([
         Paragraph("<b>CUMULATIVE PILLAR TOTALS:</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{total_displays[0]}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{total_displays[1]}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{total_displays[2]}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>-{total_cap_reduction}</b>" if totals_verifiable and total_cap_reduction > 0 else ("<b>0</b>" if totals_verifiable else "<b>Unavailable</b>"), styles["TableCellBold"]),
-        Paragraph(f"<b>{total_displays[4]}</b>", styles["TableCellBold"]),
-        Paragraph("<b>—</b>", styles["TableCellBold"]),
+        Paragraph(f"<b>{total_displays[0]}</b>", styles["TableCellBoldRight"]),
+        Paragraph(f"<b>{total_displays[1]}</b>", styles["TableCellBoldRight"]),
+        Paragraph(f"<b>{total_displays[2]}</b>", styles["TableCellBoldRight"]),
+        Paragraph(f"<b>-{total_cap_reduction}</b>" if totals_verifiable and total_cap_reduction > 0 else ("<b>0</b>" if totals_verifiable else "<b>Unavailable</b>"), styles["TableCellBoldRight"]),
+        Paragraph(f"<b>{total_displays[4]}</b>", styles["TableCellBoldRight"]),
+        Paragraph("<b>—</b>", styles["TableCellBoldCenter"]),
     ])
 
-    col_widths = [185, 55, 50, 65, 60, 55, 70]
-    p_table = Table(rows, colWidths=col_widths, repeatRows=1)
+    col_widths = [190, 54, 50, 66, 58, 52, 70]
+    p_table = Table(rows, colWidths=col_widths, repeatRows=1, splitByRow=1)
     p_table.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
             ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("TOPPADDING", (0, 0), (-1, -1), 2),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-            ("LEFTPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            *_alternating_row_commands(len(rows), 1, len(rows) - 1),
             ("BACKGROUND", (0, -1), (-1, -1), COLOR_BG_ALT),
         ])
     )
     story.append(p_table)
+    story.append(Spacer(1, 3))
     story.append(
         Paragraph(
             "<i>Accounting Clarification: 'Pre-Cap (Dampened)' reflects the sum of heuristic points "
@@ -648,7 +933,7 @@ def _build_pillars_summary_table(
             styles["Caption"],
         )
     )
-    story.append(Spacer(1, 4))
+    story.append(Spacer(1, 8))
     return story
 
 
@@ -715,7 +1000,7 @@ def _build_auth_section(
 ) -> list[Any]:
     """Authentication verification details covering SPF, DKIM, DMARC, and identity alignment."""
     story: list[Any] = []
-    story.append(Paragraph("3. SENDER AUTHENTICATION FORENSICS (SPF / DKIM / DMARC)", styles["SectionHeader"]))
+    _add_section_header(story, "3. SENDER AUTHENTICATION FORENSICS (SPF / DKIM / DMARC)", styles, min_space=140)
 
     if (not auth_data or not isinstance(auth_data, dict)) and (not risk_data or not isinstance(risk_data, dict)):
         story.append(Paragraph("<i>No authentication verifier results supplied.</i>", styles["Body"]))
@@ -728,12 +1013,29 @@ def _build_auth_section(
     dkim_info = auth_data.get("dkim", {})
     dmarc_info = auth_data.get("dmarc", {})
 
-    # Format SPF status honestly
+    # Format SPF status honestly using auth_verifier's dns_policy schema (with legacy fallback)
     spf_res = spf_info.get("independent_result") or spf_info.get("status") or "not_checked"
-    spf_dns = spf_info.get("dns_lookup", {})
-    spf_record = spf_dns.get("record") or spf_info.get("record") or "None retrieved"
-    spf_note = spf_info.get("reason") or spf_info.get("explanation") or (
-        "Connecting IP not available in static email artifact. Delivery-time SPF could not be independently verified."
+    spf_dns = spf_info.get("dns_policy") if isinstance(spf_info.get("dns_policy"), dict) else None
+    if not spf_dns:
+        spf_dns = spf_info.get("dns_lookup") if isinstance(spf_info.get("dns_lookup"), dict) else {}
+    spf_lookup_status = spf_dns.get("lookup_result", "not_checked")
+    spf_raw_record = spf_dns.get("raw_record") or spf_dns.get("record") or spf_info.get("record")
+    if spf_raw_record:
+        spf_record = str(spf_raw_record)
+    elif spf_lookup_status == "not_checked":
+        spf_err = spf_dns.get("error")
+        spf_record = (
+            f"Not retrieved ({spf_err})"
+            if spf_err
+            else "Not retrieved (live DNS disabled / not_checked)"
+        )
+    else:
+        spf_record = f"None ({spf_lookup_status})"
+    spf_note = (
+        spf_info.get("independent_result_reason")
+        or spf_info.get("reason")
+        or spf_info.get("explanation")
+        or "Connecting IP not available in static email artifact. Delivery-time SPF could not be independently verified."
     )
 
     # Format DKIM status
@@ -781,6 +1083,7 @@ def _build_auth_section(
     # Extract header values for display name and domains
     from_raw = None
     return_path_raw = None
+    reply_to_raw = None
     if email_data and isinstance(email_data, dict):
         email_meta = email_data.get("email_metadata", {})
         headers = email_data.get("headers", {})
@@ -790,6 +1093,7 @@ def _build_auth_section(
             headers = {}
         from_raw = email_meta.get("from") or headers.get("from") or email_data.get("from")
         return_path_raw = email_meta.get("return_path") or headers.get("return-path") or email_data.get("return_path")
+        reply_to_raw = email_meta.get("reply_to") or headers.get("reply-to") or email_data.get("reply_to")
 
     # Helper to parse display name and domain safely
     def _parse_addr(addr_str: Optional[str]) -> tuple[str, str]:
@@ -802,6 +1106,7 @@ def _build_auth_section(
 
     from_name, from_dom = _parse_addr(from_raw)
     _, rp_dom = _parse_addr(return_path_raw)
+    _, rt_dom = _parse_addr(reply_to_raw)
 
     # 4. Display-Name Brand Impersonation Row
     if display_spoof_ev:
@@ -849,6 +1154,28 @@ def _build_auth_section(
         rp_status = "<b>UNVERIFIED</b>"
         rp_detail = "Envelope Return-Path header not present in static email artifact; bounce alignment cannot be confirmed."
 
+    # 5b. Reply-To Header Alignment Row (non-scoring identity clue)
+    if from_dom and rt_dom:
+        if from_dom == rt_dom:
+            rt_status = "<font color='#15803d'><b>ALIGNED</b></font>"
+            rt_detail = (
+                f"Reply-To domain ('{_safe_xml(rt_dom)}') matches Header From domain "
+                f"('{_safe_xml(from_dom)}')."
+            )
+        else:
+            rt_status = "<font color='#c2410c'><b>DIVERGENT (Mismatch)</b></font>"
+            rt_detail = (
+                f"<b>Visible From Domain:</b> '{_safe_xml(from_dom)}' | "
+                f"<b>Reply-To Domain:</b> '{_safe_xml(rt_dom)}'<br/>"
+                f"Replies are directed to a different domain ({_safe_xml(reply_to_raw, max_len=80)}) than the visible sender."
+            )
+    elif reply_to_raw:
+        rt_status = "<b>PRESENT</b>"
+        rt_detail = f"Reply-To header present: <font name='Courier'>{_safe_xml(reply_to_raw, max_len=60)}</font>"
+    else:
+        rt_status = "<b>NOT PRESENT</b>"
+        rt_detail = "No Reply-To header present; replies default to visible From address."
+
     # 6. Domain Identity Spoofing Flag (Cryptographic / Protocol Level)
     spoofing_flag = auth_data.get("spoofing_detected", False) or bool(confirmed_spoof_ev)
     if spoofing_flag:
@@ -857,11 +1184,29 @@ def _build_auth_section(
     else:
         domain_spoof_status = "<font color='#15803d'><b>CLEAN (No Crypto Forgery)</b></font>"
         domain_spoof_detail = (
-            "No cryptographic domain forgery confirmed; authentication protocols failed/absent, "
+            "No cryptographic domain forgery confirmed; authentication protocols unverified/absent, "
             "with display-name heuristic evaluated separately above."
             if display_spoof_ev
             else "No high-confidence cryptographic or domain spoofing identified."
         )
+
+    dkim_tampering_note = (
+        "No cryptographic signature present"
+        if dkim_res == "none"
+        else (
+            "DKIM key DNS lookup skipped (live DNS disabled; not_checked)"
+            if dkim_res == "not_checked"
+            else (
+                "Body & signed headers intact"
+                if dkim_res == "pass"
+                else (
+                    f"Signature evaluation incomplete ({dkim_res})"
+                    if dkim_res in ("temperror", "permerror", "indeterminate")
+                    else "Cryptographic verification failure"
+                )
+            )
+        )
+    )
 
     auth_rows = [
         [
@@ -873,7 +1218,7 @@ def _build_auth_section(
             Paragraph("<b>SPF (Sender Policy Framework)</b>", styles["TableCellBold"]),
             Paragraph(f"<b>{_safe_xml(spf_res.upper())}</b>", styles["TableCellBold"]),
             Paragraph(
-                f"<b>DNS Record:</b> <font name='Courier'>{_safe_xml(spf_record, max_len=120)}</font><br/>"
+                f"<b>DNS Record ({_safe_xml(spf_lookup_status)}):</b> <font name='Courier'>{_safe_xml(spf_record, max_len=120)}</font><br/>"
                 f"<b>Forensic Limitation:</b> {_safe_xml(spf_note, max_len=200)}",
                 styles["TableCell"],
             ),
@@ -883,7 +1228,7 @@ def _build_auth_section(
             Paragraph(f"<b>{_safe_xml(dkim_res.upper())}</b>", styles["TableCellBold"]),
             Paragraph(
                 f"<b>Verification Summary:</b> {_safe_xml(dkim_sig_summary, max_len=180)}<br/>"
-                f"<b>Tampering Assessment:</b> {'No cryptographic signature present' if dkim_res == 'none' else ('Body & signed headers intact' if dkim_res == 'pass' else 'Cryptographic verification failure')}",
+                f"<b>Tampering Assessment:</b> {_safe_xml(dkim_tampering_note)}",
                 styles["TableCell"],
             ),
         ],
@@ -908,36 +1253,44 @@ def _build_auth_section(
             Paragraph(rp_detail, styles["TableCell"]),
         ],
         [
+            Paragraph("<b>Reply-To Header Alignment</b>", styles["TableCellBold"]),
+            Paragraph(rt_status, styles["TableCellBold"]),
+            Paragraph(rt_detail, styles["TableCell"]),
+        ],
+        [
             Paragraph("<b>Domain Identity Spoofing Flag</b>", styles["TableCellBold"]),
             Paragraph(domain_spoof_status, styles["TableCellBold"]),
             Paragraph(domain_spoof_detail, styles["TableCell"]),
         ],
     ]
 
-    auth_table = Table(auth_rows, colWidths=[120, 90, 330], repeatRows=1)
+    auth_table = Table(auth_rows, colWidths=[128, 90, 322], repeatRows=1, splitByRow=1)
     auth_table.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
             ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 2),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-            ("LEFTPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            *_alternating_row_commands(len(auth_rows), 1),
         ])
     )
     story.append(auth_table)
-    story.append(Spacer(1, 6))
+    story.append(Spacer(1, 8))
     return story
 
 
 def _build_url_section(
     url_data: Optional[dict[str, Any]],
     styles: dict[str, ParagraphStyle],
+    *,
+    risk_data: Optional[dict[str, Any]] = None,
 ) -> list[Any]:
-    """Suspicious URL and link threat analysis findings."""
+    """Suspicious URL and link threat analysis findings with Five-Pillar ledger reconciliation."""
     story: list[Any] = []
-    story.append(Paragraph("4. SUSPICIOUS URL & LINK THREAT HEURISTICS", styles["SectionHeader"]))
+    _add_section_header(story, "4. SUSPICIOUS URL & LINK THREAT HEURISTICS", styles, min_space=155)
 
     if not url_data or not isinstance(url_data, dict):
         story.append(Paragraph("<i>No URL threat analysis data supplied.</i>", styles["Body"]))
@@ -1002,26 +1355,45 @@ def _build_url_section(
     med_ind_count = sum(1 for f in url_findings if str(f.get("severity", "")).lower() == "medium")
     low_ind_count = sum(1 for f in url_findings if str(f.get("severity", "")).lower() == "low")
 
-    # Clear, unambiguous summary differentiating URL risk level from indicator severity
+    # Clear, unambiguous summary differentiating URL risk level, indicator severity, and Five-Pillar URL contribution
+    try:
+        from src.dashboard_pipeline import build_url_reconciliation_summary
+    except ImportError:
+        from dashboard_pipeline import build_url_reconciliation_summary
+    url_recon = build_url_reconciliation_summary(url_data, risk_data)
+
+    pillar_summary_line = ""
+    if url_recon["has_risk_data"]:
+        pillar_summary_line = (
+            f"<br/><b>Authoritative Five-Pillar URL Score (Sections 2 &amp; 7):</b> "
+            f"<b>{url_recon['capped_pillar_score']}/{url_recon['pillar_max']} pts</b> "
+            f"(Raw Pillar: {url_recon['pillar_raw_points_sum']} pts, "
+            f"Dampening Adj: -{url_recon['dampening_reduction_sum']} pts, "
+            f"Pre-Cap: {url_recon['pre_cap_score']} pts, "
+            f"Cap Reduction: -{url_recon['cap_reduction']} pts)."
+        )
+
     summary_text = (
         f"Analyzed <b>{total_urls}</b> URL(s) across <b>{unique_domains_count}</b> unique domain(s). "
-        f"Maximum URL Score: <b>{max_score}/100</b> ({overall_level.upper()} Risk).<br/>"
+        f"Maximum Standalone URL Score (Module 3): <b>{max_score}/100</b> ({overall_level.upper()} Risk).<br/>"
         f"<b>URL Risk Classifications:</b> <b>{high_risk_urls}</b> High/Critical (≥70 pts), "
         f"<b>{med_urls}</b> Medium (30–69 pts), <b>{low_urls}</b> Low/Clean (&lt;30 pts).<br/>"
         f"<b>Triggered Heuristic Indicators:</b> <b>{high_ind_count}</b> High-severity, "
         f"<b>{med_ind_count}</b> Medium-severity, <b>{low_ind_count}</b> Low-severity."
+        f"{pillar_summary_line}"
     )
-    story.append(Paragraph(summary_text, styles["Body"]))
+    story.append(Paragraph(summary_text, styles["BodyKeepNext"]))
     story.append(Paragraph(
-        "<i>Clarification: 'Indicator Severity' measures an individual heuristic anomaly (+points); "
-        "'URL Risk Level' reflects the aggregated link score (High/Critical requires ≥70 pts).</i>",
-        styles["TableCellBold"],
+        "<i>Clarification: 'Indicator Severity' and 'URL Pts (Raw)' in the table below reflect an individual heuristic anomaly "
+        "on Module 3's standalone 0–100 scale; 'URL Risk Level' reflects each individual link's aggregate score; "
+        "composite scoring uses the normalized Five-Pillar budget below.</i>",
+        styles["TableCellBoldKeepNext"],
     ))
     story.append(Spacer(1, 4))
 
     if not url_findings:
         story.append(Paragraph("<i>No malicious or suspicious heuristic indicators detected in extracted links.</i>", styles["Body"]))
-        story.append(Spacer(1, 6))
+        story.append(Spacer(1, 8))
         return story
 
     rows = [
@@ -1029,36 +1401,111 @@ def _build_url_section(
             Paragraph("Defanged URL Target", styles["TableHeader"]),
             Paragraph("URL Risk Level", styles["TableHeader"]),
             Paragraph("Heuristic Indicator", styles["TableHeader"]),
-            Paragraph("Indicator Severity", styles["TableHeader"]),
-            Paragraph("Points", styles["TableHeader"]),
+            Paragraph("Severity", styles["TableHeaderCenter"]),
+            Paragraph("URL Pts<br/>(Raw)", styles["TableHeaderRight"]),
             Paragraph("Forensic Indicator Explanation", styles["TableHeader"]),
         ]
     ]
 
     for item in url_findings[:15]:  # Bound to top 15 findings to prevent runaway report size
         rows.append([
-            Paragraph(f"<font size=5.5>{_safe_xml(item['url'], max_len=75)}</font>", styles["TableCell"]),
-            Paragraph(f"<font size=6><b>{_safe_xml(item['url_risk'], max_len=25)}</b></font>", styles["TableCellBold"]),
-            Paragraph(_safe_xml(item["indicator"], max_len=35), styles["TableCellBold"]),
-            Paragraph(f"<b>{_safe_xml(str(item['severity']).upper())}</b>", styles["TableCell"]),
-            Paragraph(f"+{item['score']}", styles["TableCell"]),
-            Paragraph(_safe_xml(item["description"], max_len=140), styles["TableCell"]),
+            Paragraph(f"<font face='Courier' size=5.8>{_safe_xml(item['url'], max_len=140)}</font>", styles["TableCell"]),
+            Paragraph(f"<b>{_safe_xml(item['url_risk'], max_len=30)}</b>", styles["TableCellBold"]),
+            Paragraph(_safe_xml(item["indicator"], max_len=50), styles["TableCellBold"]),
+            Paragraph(f"<b>{_safe_xml(str(item['severity']).upper())}</b>", styles["TableCellCenter"]),
+            Paragraph(f"+{item['score']}", styles["TableCellRight"]),
+            Paragraph(_safe_xml(item["description"], max_len=None), styles["TableCell"]),
         ])
 
-    url_table = Table(rows, colWidths=[130, 75, 95, 50, 40, 150], repeatRows=1)
+    url_table = Table(rows, colWidths=[130, 68, 126, 44, 36, 136], repeatRows=1, splitByRow=1)
     url_table.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
             ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 2),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-            ("LEFTPADDING", (0, 0), (-1, -1), 3),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            *_alternating_row_commands(len(rows), 1),
         ])
     )
     story.append(url_table)
-    story.append(Spacer(1, 6))
+
+    # URL-to-Pillar & Evidence Ledger Reconciliation Sub-table (always reconciles with Sections 2 & 7)
+    if url_recon["has_risk_data"] and url_recon["ledger_rows"]:
+        story.append(Spacer(1, 5))
+        story.append(Paragraph("URL Indicator Normalization &amp; Evidence Ledger Reconciliation", styles["SubsectionHeader"]))
+        recon_rows = [
+            [
+                Paragraph("Ledger Indicator ID", styles["TableHeader"]),
+                Paragraph("Occ.", styles["TableHeaderCenter"]),
+                Paragraph("Mod.3<br/>Raw", styles["TableHeaderRight"]),
+                Paragraph("Pillar<br/>Base", styles["TableHeaderRight"]),
+                Paragraph("Raw<br/>Pillar", styles["TableHeaderRight"]),
+                Paragraph("Damp.<br/>Adj", styles["TableHeaderRight"]),
+                Paragraph("Pre-Cap<br/>Pts", styles["TableHeaderRight"]),
+                Paragraph("Cap<br/>Adj", styles["TableHeaderRight"]),
+                Paragraph("Ledger<br/>Contrib", styles["TableHeaderRight"]),
+            ]
+        ]
+        for lr in url_recon["ledger_rows"]:
+            m3_disp = str(lr["Mod. 3 Raw Pts"])
+            damp_disp = str(lr["Dampening Adj"])
+            cap_disp = str(lr["Cap Adj"])
+            recon_rows.append([
+                Paragraph(_safe_xml(lr["Ledger Indicator ID"], max_len=None), styles["TableCellBold"]),
+                Paragraph(str(lr["Occurrences"]), styles["TableCellCenter"]),
+                Paragraph(m3_disp, styles["TableCellRight"]),
+                Paragraph(str(lr["Pillar Base Weight"]), styles["TableCellRight"]),
+                Paragraph(str(lr["Pillar Raw Pts"]), styles["TableCellRight"]),
+                Paragraph(damp_disp, styles["TableCellRight"]),
+                Paragraph(str(lr["Pre-Cap Pts"]), styles["TableCellRight"]),
+                Paragraph(cap_disp, styles["TableCellRight"]),
+                Paragraph(f"<b>+{lr['Ledger Contrib']}</b>", styles["TableCellBoldRight"]),
+            ])
+
+        cap_tot_disp = f"-{url_recon['cap_reduction']}" if url_recon["cap_reduction"] > 0 else "0"
+        damp_tot_disp = f"-{url_recon['dampening_reduction_sum']}" if url_recon["dampening_reduction_sum"] > 0 else "0"
+        recon_rows.append([
+            Paragraph("<b>CUMULATIVE URL PILLAR RECONCILIATION:</b>", styles["TableCellBold"]),
+            Paragraph("<b>—</b>", styles["TableCellBoldCenter"]),
+            Paragraph(f"<b>{url_recon['module3_raw_points_sum']}</b>", styles["TableCellBoldRight"]),
+            Paragraph("<b>—</b>", styles["TableCellBoldRight"]),
+            Paragraph(f"<b>{url_recon['pillar_raw_points_sum']}</b>", styles["TableCellBoldRight"]),
+            Paragraph(f"<b>{damp_tot_disp}</b>", styles["TableCellBoldRight"]),
+            Paragraph(f"<b>{url_recon['pre_cap_score']}</b>", styles["TableCellBoldRight"]),
+            Paragraph(f"<b>{cap_tot_disp}</b>", styles["TableCellBoldRight"]),
+            Paragraph(
+                f"<b>+{url_recon['capped_pillar_score']} / {url_recon['pillar_max']}</b>",
+                styles["TableCellBoldRight"],
+            ),
+        ])
+
+        recon_table = Table(
+            recon_rows,
+            colWidths=[164, 26, 50, 46, 46, 46, 46, 44, 72],
+            repeatRows=1,
+            splitByRow=1,
+        )
+        recon_table.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
+                ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                *_alternating_row_commands(len(recon_rows), 1, len(recon_rows) - 1),
+                ("BACKGROUND", (0, -1), (-1, -1), COLOR_BG_ALT),
+            ])
+        )
+        story.append(recon_table)
+        story.append(Spacer(1, 3))
+        story.append(Paragraph(f"<i>{_safe_xml(url_recon['methodology_note'], max_len=None)}</i>", styles["Caption"]))
+
+    story.append(Spacer(1, 8))
     return story
 
 
@@ -1285,7 +1732,7 @@ def _build_attachment_section(
 ) -> list[Any]:
     """File attachment forensics, hash integrity, and payload threat analysis."""
     story: list[Any] = []
-    story.append(Paragraph("FILE ATTACHMENT EVIDENCE & FORENSIC HEURISTICS", styles["SectionHeader"]))
+    _add_section_header(story, "4B. FILE ATTACHMENT EVIDENCE & FORENSIC HEURISTICS", styles, min_space=105)
 
     # 1. Distinguish missing or invalid container from valid empty list
     if (
@@ -1603,13 +2050,13 @@ def _build_attachment_section(
                 ("BACKGROUND", (0, 0), (0, -1), COLOR_BG_ALT),
                 ("BACKGROUND", (2, 0), (2, -1), COLOR_BG_ALT),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("TOPPADDING", (0, 0), (-1, -1), 2),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-                ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
             ])
         )
-        story.append(KeepTogether([card_table, Spacer(1, 4)]))
+        story.append(KeepTogether([card_table, Spacer(1, 5)]))
 
     # Forensic footnote clearly stating static heuristic scope
     story.append(
@@ -1622,7 +2069,7 @@ def _build_attachment_section(
             styles["Caption"],
         )
     )
-    story.append(Spacer(1, 6))
+    story.append(Spacer(1, 8))
     return story
 
 
@@ -1633,77 +2080,116 @@ def _build_routing_section(
 ) -> list[Any]:
     """Email transmission hop analysis and network classification."""
     story: list[Any] = []
-    story.append(Paragraph("5. EMAIL ROUTING & NETWORK TOPOLOGY FORENSICS", styles["SectionHeader"]))
+    _add_section_header(story, "5. EMAIL ROUTING & NETWORK TOPOLOGY FORENSICS", styles, min_space=140)
 
-    if not routing_data or not isinstance(routing_data, dict):
-        story.append(Paragraph("<i>No routing analysis data supplied.</i>", styles["Body"]))
-        story.append(Spacer(1, 6))
-        return story
+    try:
+        from src.dashboard_pipeline import summarize_routing_status
+    except ImportError:
+        from dashboard_pipeline import summarize_routing_status
 
-    hops = routing_data.get("hops", [])
-    total_hops = routing_data.get("total_hops") if routing_data.get("total_hops") is not None else len(hops)
-    warnings = routing_data.get("warnings") or routing_data.get("global_warnings") or []
-    if not isinstance(warnings, list):
-        warnings = [str(warnings)]
+    routing_summary = summarize_routing_status(routing_data)
+    status_code = routing_summary["status_code"]
+    status_label = routing_summary["status_label"]
 
-    raw_anomalies = routing_data.get("anomalies_detected")
-    if total_hops == 0:
-        # Zero hops: no routing path was traversed; no routing anomalies detected.
-        # An absence of routing evidence is NOT proof of route security nor maliciousness.
-        anomalies = False
-    elif raw_anomalies is not None:
-        # Use authoritative boolean result from routing analyzer
-        anomalies = bool(raw_anomalies)
-    else:
-        # Legacy fallback without anomalies_detected field:
-        # Infer anomalies ONLY from actual anomaly indicators or well-defined anomaly warnings,
-        # never from arbitrary informational warnings (e.g. absent headers or missing timestamps).
-        SUSPICIOUS_WARNING_KEYWORDS = ("loop", "mismatch", "rfc1918", "inversion", "forged", "anomaly", "suspicious")
-        anomalies = (
-            any(bool(h.get("anomalies")) for h in hops)
-            or any(
-                any(k in str(w).lower() for k in SUSPICIOUS_WARNING_KEYWORDS)
-                for w in warnings
-            )
-            or (
-                routing_data.get("route_order", {}).get("ordering_ambiguity", False)
-                and any("inversion" in str(w).lower() or "loop" in str(w).lower() for w in warnings)
-            )
-        )
-
-    geo_enabled = routing_data.get("geolocation_enabled", False)
-    geo_status = routing_data.get("geolocation_status", "database_not_found")
-
-    geo_note = (
-        "Geolocation DB active"
-        if geo_enabled
-        else f"Offline analysis mode ({geo_status}) — Geolocation coordinates not simulated."
-    )
-
-    story.append(Paragraph(
-        f"Inspected <b>{total_hops}</b> transmission hop(s). Anomalies detected: <b>{'YES' if anomalies else 'NO'}</b>. "
-        f"Geolocation: <i>{_safe_xml(geo_note)}</i>",
-        styles["Body"],
-    ))
-    story.append(Spacer(1, 3))
-
-    if not hops:
+    if status_code == "unavailable":
         story.append(Paragraph(
-            "<i>No Received header routing evidence available in static artifact; transmission path could not be independently reconstructed. "
-            "(Absence of routing headers is not evidence of malicious activity nor proof of route security.)</i>",
+            f"Routing Status: <b>{_safe_xml(status_label)}</b>. "
+            f"<i>{_safe_xml(routing_summary['detail_note'])}</i>",
             styles["Body"],
         ))
-        story.append(Spacer(1, 6))
+        story.append(Spacer(1, 8))
+        return story
+
+    assert isinstance(routing_data, dict)
+    hops = routing_data.get("hops", [])
+    total_hops = routing_summary["total_hops"]
+    usable_hops = routing_summary["usable_hops"]
+
+    # Build IP -> GeoIP map from routing_analyzer's unique_ips structure
+    ip_geo_map: dict[str, dict[str, Any]] = {}
+    unique_ips_list = routing_data.get("unique_ips", [])
+    if isinstance(unique_ips_list, list):
+        for u_ip in unique_ips_list:
+            if isinstance(u_ip, dict) and u_ip.get("ip") and isinstance(u_ip.get("geolocation"), dict):
+                ip_geo_map[str(u_ip["ip"])] = u_ip["geolocation"]
+
+    geo_summary = routing_data.get("geolocation_summary")
+    if isinstance(geo_summary, dict) and geo_summary:
+        provider_used = str(geo_summary.get("provider_used") or "None")
+        geolocated_ips = geo_summary.get("geolocated_ips", 0)
+        eligible_ips = geo_summary.get("eligible_public_ips", 0)
+        geo_err = geo_summary.get("geoip_init_error")
+        is_unconfigured = (
+            "unconfigured" in provider_used.lower()
+            or "unavailable" in provider_used.lower()
+            or bool(geo_err)
+            or provider_used.strip().lower() in ("none", "")
+        )
+        geo_enabled = (not is_unconfigured) and geolocated_ips > 0
+        if is_unconfigured:
+            err_note = f" ({geo_err})" if geo_err else ""
+            geo_note = (
+                f"Offline analysis mode (GeoLite2 database unavailable / not configured{err_note}; lookup status: not_checked) — "
+                "Geolocation coordinates not simulated."
+            )
+        elif geolocated_ips > 0:
+            geo_note = (
+                f"Offline GeoIP active ({provider_used}): geolocated {geolocated_ips}/{eligible_ips} public IP(s). "
+                "Reflects server infrastructure only."
+            )
+        else:
+            geo_note = (
+                f"Offline GeoIP configured ({provider_used}): {geolocated_ips}/{eligible_ips} public IP(s) geolocated."
+            )
+    else:
+        geo_enabled = bool(routing_data.get("geolocation_enabled", False))
+        geo_status = routing_data.get("geolocation_status", "database_not_found")
+        geo_note = (
+            "Geolocation DB active"
+            if geo_enabled
+            else f"Offline analysis mode ({geo_status}) — Geolocation coordinates not simulated."
+        )
+
+    hop_summary_str = (
+        f"Inspected <b>{total_hops}</b> transmission hop(s) ({usable_hops} usable)"
+        if usable_hops != total_hops
+        else f"Inspected <b>{total_hops}</b> transmission hop(s)"
+    )
+    story.append(Paragraph(
+        f"{hop_summary_str}. Routing Status: <b>{_safe_xml(status_label)}</b><br/>"
+        f"Geolocation: <i>{_safe_xml(geo_note)}</i>",
+        styles["BodyKeepNext"],
+    ))
+
+    indicators = routing_summary.get("anomaly_indicators") or []
+    if status_code == "anomalies_detected" and indicators:
+        ind_text = "; ".join(_safe_xml(ind, max_len=None) for ind in indicators)
+        story.append(Paragraph(
+            f"<b>Flagged Routing Indicators:</b> {ind_text}",
+            styles["TableCellBoldKeepNext"],
+        ))
+    story.append(Spacer(1, 4))
+
+    if not hops or usable_hops == 0:
+        if not hops:
+            no_ev_msg = (
+                "No Received header routing evidence available in static artifact; transmission path could not be "
+                "independently reconstructed. (Absence of routing headers is not evidence of malicious activity nor proof of route security.)"
+            )
+        else:
+            no_ev_msg = routing_summary["detail_note"]
+        story.append(Paragraph(f"<i>{_safe_xml(no_ev_msg, max_len=None)}</i>", styles["Body"]))
+        story.append(Spacer(1, 8))
         return story
 
     rows = [
         [
-            Paragraph("Hop #", styles["TableHeader"]),
+            Paragraph("Hop #", styles["TableHeaderCenter"]),
             Paragraph("Relaying IP", styles["TableHeader"]),
             Paragraph("Scope / Classification", styles["TableHeader"]),
             Paragraph("Hostname / Domain Claim", styles["TableHeader"]),
             Paragraph("Geo / Country", styles["TableHeader"]),
-            Paragraph("Hop Anomalies & Flags", styles["TableHeader"]),
+            Paragraph("Trust & Anomalies", styles["TableHeader"]),
         ]
     ]
 
@@ -1711,50 +2197,70 @@ def _build_routing_section(
         hop_num = h.get("hop_number") if h.get("hop_number") is not None else (h.get("index") or 0)
         ip_val = h.get("ip")
         ip_type = h.get("ip_type") or h.get("scope") or "Unknown"
-        country = h.get("country") or ("N/A (Offline)" if not geo_enabled else "Unknown")
+        country = h.get("country")
 
         if not ip_val and h.get("extracted_ips"):
             extracted = h.get("extracted_ips")
             if isinstance(extracted, list) and extracted and isinstance(extracted[0], dict):
-                ip_val = ", ".join(x.get("ip", "") for x in extracted if x.get("ip"))
+                ip_strs = [str(x.get("ip")) for x in extracted if x.get("ip")]
+                ip_val = ", ".join(ip_strs)
                 scopes = [
-                    "Public" if x.get("is_global") else ("Private" if x.get("is_private") else "Other")
+                    str(x.get("ip_type_label") or ("public" if x.get("is_global") else ("private" if x.get("is_private") else "other"))).title()
                     for x in extracted if isinstance(x, dict)
                 ]
                 ip_type = "/".join(scopes) if scopes else "Unknown"
-                first_geo = next((x.get("country") for x in extracted if isinstance(x, dict) and x.get("country")), None)
-                if first_geo:
-                    country = first_geo
+
+                geo_parts: list[str] = []
+                for ip_str in ip_strs:
+                    geo = ip_geo_map.get(ip_str)
+                    if not geo:
+                        continue
+                    l_stat = geo.get("lookup_status", "not_checked")
+                    if l_stat == "success":
+                        loc_bits = [str(b) for b in (geo.get("city"), geo.get("country")) if b]
+                        geo_parts.append(", ".join(loc_bits) if loc_bits else str(geo.get("country_code") or "Located"))
+                    elif l_stat == "not_checked":
+                        geo_parts.append("Not checked")
+                    else:
+                        geo_parts.append(str(l_stat))
+                if geo_parts:
+                    country = " | ".join(geo_parts)
+
+        if not country:
+            country = "Not checked (Offline)" if not geo_enabled else "Not checked"
 
         if not ip_val:
             ip_val = "None extracted"
 
         by_host = h.get("by_host") or h.get("from_host") or "N/A"
-        hop_anom = ", ".join(h.get("anomalies", [])) if h.get("anomalies") else "None"
+        trust_label = h.get("trust_label")
+        anom_str = ", ".join(h.get("anomalies", [])) if h.get("anomalies") else "None"
+        hop_anom = f"{anom_str} [{trust_label}]" if trust_label else anom_str
 
         rows.append([
-            Paragraph(f"#{hop_num}", styles["TableCellBold"]),
-            Paragraph(f"<font size=5.5>{_safe_xml(ip_val)}</font>", styles["MonoSmall"]),
+            Paragraph(f"#{hop_num}", styles["TableCellBoldCenter"]),
+            Paragraph(f"<font face='Courier' size=5.8>{_safe_xml(ip_val)}</font>", styles["MonoSmall"]),
             Paragraph(_safe_xml(ip_type), styles["TableCell"]),
-            Paragraph(_safe_xml(by_host, max_len=60), styles["TableCell"]),
+            Paragraph(_safe_xml(by_host, max_len=80), styles["TableCell"]),
             Paragraph(_safe_xml(country), styles["TableCell"]),
-            Paragraph(_safe_xml(hop_anom, max_len=60), styles["TableCell"]),
+            Paragraph(_safe_xml(hop_anom, max_len=None), styles["TableCell"]),
         ])
 
-    r_table = Table(rows, colWidths=[35, 80, 80, 130, 75, 140], repeatRows=1)
+    r_table = Table(rows, colWidths=[34, 82, 82, 128, 76, 138], repeatRows=1, splitByRow=1)
     r_table.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
             ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 2),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-            ("LEFTPADDING", (0, 0), (-1, -1), 3),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            *_alternating_row_commands(len(rows), 1),
         ])
     )
     story.append(r_table)
-    story.append(Spacer(1, 6))
+    story.append(Spacer(1, 8))
     return story
 
 
@@ -1764,74 +2270,92 @@ def _build_ai_section(
 ) -> list[Any]:
     """AI text and phishing intent classification with epistemic warnings."""
     story: list[Any] = []
-    story.append(Paragraph("6. AI SEMANTIC & PHISHING INTENT CLASSIFICATION", styles["SectionHeader"]))
+    _add_section_header(story, "6. AI SEMANTIC & PHISHING INTENT CLASSIFICATION", styles, min_space=120)
 
     if not ai_data or not isinstance(ai_data, dict):
         story.append(Paragraph("<i>No AI semantic classification results supplied.</i>", styles["Body"]))
         story.append(Spacer(1, 6))
         return story
 
+    classification = ai_data.get("classification")
+    if not isinstance(classification, dict):
+        classification = {}
+    conf_assess = ai_data.get("confidence_assessment")
+    if not isinstance(conf_assess, dict):
+        conf_assess = {}
+    model_meta = ai_data.get("model_metadata")
+    if not isinstance(model_meta, dict):
+        model_meta = {}
+    raw_model_out = ai_data.get("raw_model_output")
+    if not isinstance(raw_model_out, dict):
+        raw_model_out = {}
+
     verdict = (
         ai_data.get("verdict")
         or ai_data.get("semantic_verdict")
-        or (ai_data.get("classification", {}).get("semantic_verdict") if isinstance(ai_data.get("classification"), dict) else None)
+        or classification.get("semantic_verdict")
         or "unknown"
     )
-    confidence = (
-        ai_data.get("confidence")
-        or ai_data.get("probability")
-        or (ai_data.get("classification", {}).get("confidence") if isinstance(ai_data.get("classification"), dict) else None)
-        or (ai_data.get("confidence_assessment", {}).get("model_confidence") if isinstance(ai_data.get("confidence_assessment"), dict) else None)
-        or 0.0
-    )
+    confidence = ai_data.get("confidence")
+    if confidence is None:
+        confidence = ai_data.get("probability")
+    if confidence is None:
+        confidence = classification.get("confidence")
+    if confidence is None:
+        confidence = conf_assess.get("model_confidence")
+
     model_status = (
-        ai_data.get("model_status")
-        or (ai_data.get("model_metadata", {}).get("status") if isinstance(ai_data.get("model_metadata"), dict) else None)
+        model_meta.get("model_status")
+        or ai_data.get("model_status")
+        or model_meta.get("status")
         or ai_data.get("analysis_status")
-        or "unknown"
+        or "unavailable"
     )
     model_name = (
-        ai_data.get("model_name")
-        or (ai_data.get("model_metadata", {}).get("model_name") if isinstance(ai_data.get("model_metadata"), dict) else None)
-        or "aamoshdahal/email-phishing-distilbert-finetuned"
+        model_meta.get("model_id")
+        or ai_data.get("model_id")
+        or model_meta.get("model_name")
+        or ai_data.get("model_name")
+        or model_meta.get("architecture")
+        or "Unavailable (not specified)"
     )
-    raw_label = (
-        (ai_data.get("raw_model_output", {}).get("raw_label") if isinstance(ai_data.get("raw_model_output"), dict) else None)
-        or "N/A"
-    )
+    raw_label = raw_model_out.get("raw_label") or "N/A"
 
-    conf_pct = f"{confidence * 100:.2f}%" if isinstance(confidence, float) and confidence <= 1.0 else f"{confidence}%"
+    if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+        conf_pct = f"{confidence * 100:.2f}%" if float(confidence) <= 1.0 else f"{confidence}%"
+    else:
+        conf_pct = "N/A (not executed)"
 
     ai_rows = [
         [
             Paragraph("AI Semantic Verdict:", styles["TableCellBold"]),
             Paragraph(f"<b>{_safe_xml(str(verdict).upper())}</b> (Raw: {_safe_xml(raw_label)})", styles["TableCellBold"]),
             Paragraph("Model Architecture:", styles["TableCellBold"]),
-            Paragraph(_safe_xml(model_name, max_len=60), styles["TableCell"]),
+            Paragraph(_safe_xml(model_name, max_len=80), styles["TableCell"]),
         ],
         [
-            Paragraph("Internal Confidence:", styles["TableCellBold"]),
-            Paragraph(f"<b>{conf_pct}</b>", styles["TableCellBold"]),
+            Paragraph("Internal Softmax Confidence:", styles["TableCellBold"]),
+            Paragraph(f"<b>{conf_pct}</b> <font size=6 color='#475569'>(Uncalibrated)</font>", styles["TableCellBold"]),
             Paragraph("Runtime Execution Status:", styles["TableCellBold"]),
             Paragraph(_safe_xml(model_status), styles["TableCell"]),
         ],
     ]
 
-    ai_table = Table(ai_rows, colWidths=[100, 170, 110, 160])
+    ai_table = Table(ai_rows, colWidths=[112, 158, 112, 158])
     ai_table.setStyle(
         TableStyle([
             ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
             ("BACKGROUND", (0, 0), (0, -1), COLOR_BG_ALT),
             ("BACKGROUND", (2, 0), (2, -1), COLOR_BG_ALT),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-            ("LEFTPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
         ])
     )
     story.append(ai_table)
-    story.append(Spacer(1, 3))
+    story.append(Spacer(1, 4))
 
     # Mandatory Epistemic Caveat Callout
     caveat_text = (
@@ -1842,16 +2366,353 @@ def _build_ai_section(
     caveat_table = Table([[Paragraph(caveat_text, styles["CaveatBox"])]], colWidths=[USABLE_WIDTH])
     caveat_table.setStyle(
         TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#fffbeb")), # Light amber
-            ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#fde68a")),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ("LEFTPADDING", (0, 0), (-1, -1), 6),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#fffbeb")),
+            ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#f59e0b")),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 7),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 7),
         ])
     )
     story.append(caveat_table)
-    story.append(Spacer(1, 6))
+    story.append(Spacer(1, 8))
+    return story
+
+
+def _build_bec_section(
+    bec_data: Optional[dict[str, Any]],
+    styles: dict[str, ParagraphStyle],
+) -> list[Any]:
+    """Independent Business Email Compromise (BEC) & social-engineering heuristic analysis."""
+    story: list[Any] = []
+    _add_section_header(story, "6B. BUSINESS EMAIL COMPROMISE (BEC) ANALYSIS", styles, min_space=130)
+
+    note_table = Table(
+        [[
+            Paragraph(
+                "<b>Analytical Scope Notice:</b> Independent BEC assessment: findings are not added to the "
+                "five-pillar composite risk score.",
+                styles["CaveatBox"],
+            )
+        ]],
+        colWidths=[USABLE_WIDTH],
+    )
+    note_table.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), COLOR_BG_ALT),
+            ("BOX", (0, 0), (-1, -1), 0.75, COLOR_BORDER),
+            ("LEFTPADDING", (0, 0), (-1, -1), 7),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ])
+    )
+    story.append(note_table)
+    story.append(Spacer(1, 5))
+
+    if not isinstance(bec_data, dict) or not bec_data:
+        missing_box = Table(
+            [[
+                Paragraph(
+                    "<b>BEC Analysis Status:</b> NOT PROVIDED / UNAVAILABLE<br/>"
+                    "<i>No Business Email Compromise analysis payload was supplied with this report request. "
+                    "Absence of BEC data does not verify safety from impersonation, gift-card scams, or payment diversion.</i>",
+                    styles["TableCell"],
+                )
+            ]],
+            colWidths=[USABLE_WIDTH],
+        )
+        missing_box.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), COLOR_BG_CARD),
+                ("BOX", (0, 0), (-1, -1), 0.75, COLOR_BORDER),
+                ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ])
+        )
+        story.append(missing_box)
+        story.append(Spacer(1, 8))
+        return story
+
+    raw_status = str(bec_data.get("analysis_status") or "unavailable").strip().lower()
+    raw_level = str(bec_data.get("bec_risk_level") or "unavailable").strip().lower()
+    is_available = raw_status == "completed" and raw_level in ("none", "low", "medium", "high")
+    norm_level = raw_level if is_available else "unavailable"
+    esc_rec = bool(bec_data.get("escalation_recommended")) if is_available else False
+
+    level_color = RISK_COLORS.get(norm_level, COLOR_SLATE_MID)
+    if norm_level == "unavailable":
+        level_color = COLOR_MEDIUM
+
+    patterns_raw = bec_data.get("detected_patterns") if (is_available and isinstance(bec_data.get("detected_patterns"), list)) else []
+    patterns_disp = (
+        ", ".join(_mask_bec_pii_text(p) for p in patterns_raw if p)
+        if patterns_raw
+        else ("Unavailable (analysis incomplete)" if not is_available else "None detected")
+    )
+    esc_disp = (
+        f"<font color='{COLOR_CRITICAL.hexval()}'><b>YES — ANALYST ESCALATION RECOMMENDED</b></font>"
+        if esc_rec
+        else (
+            f"<font color='{COLOR_MEDIUM.hexval()}'><b>UNAVAILABLE — MANUAL REVIEW ADVISED</b></font>"
+            if not is_available
+            else "NO (Standard handling)"
+        )
+    )
+
+    summary_rows = [
+        [
+            Paragraph("Analysis Status:", styles["TableCellBold"]),
+            Paragraph(f"<b>{_safe_xml(raw_status.upper())}</b>", styles["TableCellBold"]),
+            Paragraph("BEC Risk Level:", styles["TableCellBold"]),
+            Paragraph(f"<font color='{level_color.hexval()}'><b>{_safe_xml(norm_level.upper())}</b></font>", styles["TableCellBold"]),
+        ],
+        [
+            Paragraph("Escalation Recommended:", styles["TableCellBold"]),
+            Paragraph(esc_disp, styles["TableCell"]),
+            Paragraph("Detected Patterns:", styles["TableCellBold"]),
+            Paragraph(_safe_xml(patterns_disp, max_len=None), styles["TableCell"]),
+        ],
+    ]
+    summary_table = Table(summary_rows, colWidths=[112, 158, 112, 158])
+    summary_table.setStyle(
+        TableStyle([
+            ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
+            ("BACKGROUND", (0, 0), (0, -1), COLOR_BG_ALT),
+            ("BACKGROUND", (2, 0), (2, -1), COLOR_BG_ALT),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ])
+    )
+    story.append(summary_table)
+    story.append(Spacer(1, 5))
+
+    if not is_available:
+        err_reason = _mask_bec_pii_text(bec_data.get("error") or "BEC analyzer did not complete evaluation.")
+        unavail_box = Table(
+            [[
+                Paragraph(
+                    f"<b>BEC Evaluation Unavailable:</b> {_safe_xml(err_reason, max_len=None)}<br/>"
+                    "<i>Absence of BEC rule matches under an unavailable state must not be interpreted as safety.</i>",
+                    styles["CaveatBox"],
+                )
+            ]],
+            colWidths=[USABLE_WIDTH],
+        )
+        unavail_box.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#fffbeb")),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#f59e0b")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ])
+        )
+        story.append(unavail_box)
+        story.append(Spacer(1, 5))
+    else:
+        triggered_rules = bec_data.get("triggered_rules") if isinstance(bec_data.get("triggered_rules"), list) else []
+        if triggered_rules:
+            story.append(Paragraph("Triggered BEC Detection Rules & Explanations", styles["SubsectionHeader"]))
+            rule_rows = [[
+                Paragraph("Rule ID & Category", styles["TableHeader"]),
+                Paragraph("Source", styles["TableHeader"]),
+                Paragraph("Severity", styles["TableHeaderCenter"]),
+                Paragraph("Forensic Explanation, Corroboration & Bounded Evidence", styles["TableHeader"]),
+            ]]
+            for r in triggered_rules:
+                if not isinstance(r, dict):
+                    continue
+                rid = _mask_bec_pii_text(r.get("rule_id") or "UNKNOWN")
+                cat = _mask_bec_pii_text(r.get("category") or "unknown")
+                src = _mask_bec_pii_text(r.get("source") or "unknown")
+                sev = str(r.get("severity") or "none").upper()
+                expl = _mask_bec_pii_text(r.get("explanation") or "")
+                corr = r.get("corroboration") if isinstance(r.get("corroboration"), dict) else {}
+                supp = corr.get("supporting_rule_ids") if isinstance(corr.get("supporting_rule_ids"), list) else []
+                ev_items = r.get("matched_evidence") if isinstance(r.get("matched_evidence"), list) else []
+
+                detail_parts = [_safe_xml(expl, max_len=None)]
+                if supp:
+                    detail_parts.append(
+                        f"<b>Corroboration ({'YES' if corr.get('corroborated') else 'Context'}):</b> "
+                        + _safe_xml(", ".join(_mask_bec_pii_text(s) for s in supp if s), max_len=None)
+                    )
+                if ev_items:
+                    masked_ev = "; ".join(_safe_xml(_mask_bec_pii_text(ev), max_len=None) for ev in ev_items if ev)
+                    detail_parts.append(f"<b>Evidence:</b> {masked_ev}")
+
+                rule_rows.append([
+                    Paragraph(f"<b>{_safe_xml(rid, max_len=None)}</b><br/><font size=6.2 color='#475569'>{_safe_xml(cat, max_len=None)}</font>", styles["TableCell"]),
+                    Paragraph(_safe_xml(src), styles["TableCell"]),
+                    Paragraph(f"<b>{_safe_xml(sev)}</b>", styles["TableCellCenter"]),
+                    Paragraph("<br/>".join(detail_parts), styles["TableCell"]),
+                ])
+
+            t_rules = Table(rule_rows, colWidths=[138, 56, 48, 298], repeatRows=1, splitByRow=1)
+            rule_cmds = [
+                ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
+                ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ] + _alternating_row_commands(len(rule_rows))
+            t_rules.setStyle(TableStyle(rule_cmds))
+            story.append(t_rules)
+            story.append(Spacer(1, 5))
+        else:
+            story.append(
+                Paragraph(
+                    "<i>Zero BEC detection rules triggered across evaluated headers, subject, and body content.</i>",
+                    styles["Body"],
+                )
+            )
+            story.append(Spacer(1, 4))
+
+        corr_list = bec_data.get("corroborated_evidence") if isinstance(bec_data.get("corroborated_evidence"), list) else []
+        if corr_list:
+            story.append(Paragraph("Corroborated BEC Evidence Groups", styles["SubsectionHeader"]))
+            corr_rows = [[
+                Paragraph("Primary Rule", styles["TableHeader"]),
+                Paragraph("Severity", styles["TableHeaderCenter"]),
+                Paragraph("Supporting Signals", styles["TableHeader"]),
+                Paragraph("Corroborated Summary", styles["TableHeader"]),
+            ]]
+            for c in corr_list:
+                if not isinstance(c, dict):
+                    continue
+                supp_s = c.get("supporting_rule_ids") if isinstance(c.get("supporting_rule_ids"), list) else []
+                corr_rows.append([
+                    Paragraph(f"<b>{_safe_xml(_mask_bec_pii_text(c.get('rule_id')), max_len=None)}</b>", styles["TableCell"]),
+                    Paragraph(f"<b>{_safe_xml(str(c.get('severity') or 'none').upper())}</b>", styles["TableCellCenter"]),
+                    Paragraph(_safe_xml(", ".join(_mask_bec_pii_text(s) for s in supp_s if s) or "None", max_len=None), styles["TableCell"]),
+                    Paragraph(_safe_xml(_mask_bec_pii_text(c.get("summary") or ""), max_len=None), styles["TableCell"]),
+                ])
+            t_corr = Table(corr_rows, colWidths=[130, 48, 138, 224], repeatRows=1, splitByRow=1)
+            t_corr.setStyle(
+                TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
+                    ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                ] + _alternating_row_commands(len(corr_rows)))
+            )
+            story.append(t_corr)
+            story.append(Spacer(1, 5))
+
+    id_obs = bec_data.get("identity_observations") if isinstance(bec_data.get("identity_observations"), dict) else {}
+    mod_obs = bec_data.get("contextual_modifiers") if isinstance(bec_data.get("contextual_modifiers"), dict) else {}
+
+    def _fmt_obs_val(val: Any) -> str:
+        if isinstance(val, list):
+            cleaned = ", ".join(_mask_bec_pii_text(v) for v in val if v)
+            return cleaned or "None"
+        if isinstance(val, bool):
+            return "Yes" if val else "No"
+        if val is None or val == "":
+            return "Not present / N/A"
+        return _mask_bec_pii_text(val)
+
+    id_specs = (
+        ("from_display_name", "Sender Display Claim"),
+        ("from_domain", "Sender Domain"),
+        ("from_org_domain", "Sender Org Domain"),
+        ("from_is_freemail", "Sender Public Freemail"),
+        ("from_claims_executive_title", "Claims Executive Title"),
+        ("reply_to_domain", "Reply-To Domain"),
+        ("reply_to_org_domain", "Reply-To Org Domain"),
+        ("reply_to_differs_from_sender", "Reply-To Differs From Sender"),
+        ("return_path_domain", "Return-Path Domain"),
+        ("recipient_domains", "Untrusted Recipient Domains"),
+        ("configured_trusted_org_domains", "Configured Trusted Org Domains"),
+        ("thread_headers_present", "Threading Headers Present"),
+        ("multi_identity_divergence", "Multi-Identity Divergence"),
+    )
+    id_lines = [
+        f"• <b>{_safe_xml(lbl)}:</b> {_safe_xml(_fmt_obs_val(id_obs[k]), max_len=None)}"
+        for k, lbl in id_specs
+        if k in id_obs
+    ]
+
+    mod_specs = (
+        ("verification_bypass_present", "Verification Bypass Plea"),
+        ("secrecy_framing_present", "Secrecy / Isolation Framing"),
+        ("coercive_urgency_present", "Coercive Urgency + Task"),
+        ("thread_prefix_without_references", "Unthreaded Re:/Fwd: Prefix"),
+        ("reply_to_divergence_present", "Reply-To Org Divergence"),
+        ("boilerplate_footer_stripped", "Legal Disclaimer Excluded"),
+        ("text_truncated", "Text Bounded at Ceiling"),
+        ("benign_mail_flow_hints", "Benign Flow Hints"),
+    )
+    mod_lines = [
+        f"• <b>{_safe_xml(lbl)}:</b> {_safe_xml(_fmt_obs_val(mod_obs[k]), max_len=None)}"
+        for k, lbl in mod_specs
+        if k in mod_obs
+    ]
+
+    if id_lines or mod_lines:
+        ctx_rows = [
+            [
+                Paragraph("Identity Observations (Domains & Role Signals)", styles["TableHeader"]),
+                Paragraph("Contextual & Behavioral Modifiers", styles["TableHeader"]),
+            ],
+            [
+                Paragraph("<br/>".join(id_lines) if id_lines else "<i>Unavailable</i>", styles["TableCell"]),
+                Paragraph("<br/>".join(mod_lines) if mod_lines else "<i>Unavailable</i>", styles["TableCell"]),
+            ],
+        ]
+        t_ctx = Table(ctx_rows, colWidths=[270, 270], repeatRows=1, splitByRow=1)
+        t_ctx.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
+                ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ])
+        )
+        story.append(t_ctx)
+        story.append(Spacer(1, 5))
+
+    lims = bec_data.get("limitations") if isinstance(bec_data.get("limitations"), list) else []
+    if lims:
+        lim_html = "<br/>".join(f"• {_safe_xml(_mask_bec_pii_text(l), max_len=None)}" for l in lims if l)
+        lim_table = Table(
+            [
+                [Paragraph("BEC Analysis Limitations & Caveats", styles["TableHeader"])],
+                [Paragraph(lim_html, styles["TableCell"])],
+            ],
+            colWidths=[USABLE_WIDTH],
+            repeatRows=1,
+            splitByRow=1,
+        )
+        lim_table.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
+                ("BACKGROUND", (0, 1), (-1, -1), COLOR_BG_CARD),
+                ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ])
+        )
+        story.append(lim_table)
+
+    story.append(Spacer(1, 8))
     return story
 
 
@@ -1859,9 +2720,9 @@ def _build_evidence_chain_table(
     risk_data: dict[str, Any],
     styles: dict[str, ParagraphStyle],
 ) -> list[Any]:
-    """Complete, auditable forensic evidence chain with exact point reconciliation."""
+    """Complete, auditable forensic evidence chain with full unwrapped rationales and point reconciliation."""
     story: list[Any] = []
-    story.append(Paragraph("7. EVIDENCE LEDGER & RECONCILIATION STATUS", styles["SectionHeader"]))
+    _add_section_header(story, "7. EVIDENCE LEDGER & RECONCILIATION STATUS", styles, min_space=150)
 
     evidence_list = risk_data.get("evidence") if isinstance(risk_data, dict) else []
     final_score = _safe_composite_score(risk_data.get("risk_score")) if isinstance(risk_data, dict) else None
@@ -1887,12 +2748,12 @@ def _build_evidence_chain_table(
     headers = [
         Paragraph("Pillar Vector", styles["TableHeader"]),
         Paragraph("Indicator Key / ID", styles["TableHeader"]),
-        Paragraph("Sev", styles["TableHeader"]),
-        Paragraph("Cnt", styles["TableHeader"]),
-        Paragraph("Raw", styles["TableHeader"]),
-        Paragraph("Damp", styles["TableHeader"]),
-        Paragraph("Cap Adj", styles["TableHeader"]),
-        Paragraph("Score Contrib", styles["TableHeader"]),
+        Paragraph("Sev", styles["TableHeaderCenter"]),
+        Paragraph("Cnt", styles["TableHeaderRight"]),
+        Paragraph("Raw", styles["TableHeaderRight"]),
+        Paragraph("Damp", styles["TableHeaderRight"]),
+        Paragraph("Cap Adj", styles["TableHeaderRight"]),
+        Paragraph("Score Contrib", styles["TableHeaderRight"]),
         Paragraph("Forensic Indicator Rationale", styles["TableHeader"]),
     ]
     rows = [headers]
@@ -1981,26 +2842,26 @@ def _build_evidence_chain_table(
         displayed_cap_adj = str(cap_adj) if row_valid and cap_adj is not None else "Unavailable"
         if row_valid and contrib is not None:
             if contrib == 0 and (raw_p == 0 or "corroborat" in expl.lower()):
-                contrib_p = Paragraph("<b>0 pts (Corroborating)</b>", styles["TableCellBold"])
+                contrib_p = Paragraph("<b>0 pts (Corroborating)</b>", styles["TableCellBoldRight"])
             elif contrib == 0:
-                contrib_p = Paragraph("0 pts", styles["TableCell"])
+                contrib_p = Paragraph("0 pts", styles["TableCellRight"])
             else:
-                contrib_p = Paragraph(f"<b>+{contrib}</b>", styles["TableCellBold"])
+                contrib_p = Paragraph(f"<b>+{contrib}</b>", styles["TableCellBoldRight"])
         else:
-            contrib_p = Paragraph("<b>Unavailable</b>", styles["TableCellBold"])
+            contrib_p = Paragraph("<b>Unavailable</b>", styles["TableCellBoldRight"])
         if issues:
             expl = "Evidence row unavailable for totals: " + "; ".join(issues) + ". " + expl
 
         rows.append([
-            Paragraph(_safe_xml(pillar), styles["TableCellBold"]),
-            Paragraph(_safe_xml(ind, max_len=30), styles["TableCell"]),
-            Paragraph(_safe_xml(sev), styles["TableCell"]),
-            Paragraph(_safe_xml(displayed_count), styles["TableCell"]),
-            Paragraph(_safe_xml(displayed_raw), styles["TableCell"]),
-            Paragraph(_safe_xml(displayed_damp), styles["TableCell"]),
-            Paragraph(_safe_xml(displayed_cap_adj), styles["TableCell"]),
+            Paragraph(_safe_xml(pillar, max_len=None), styles["TableCellBold"]),
+            Paragraph(f"<font size=5.8>{_safe_xml(ind, max_len=None)}</font>", styles["TableCell"]),
+            Paragraph(_safe_xml(sev), styles["TableCellCenter"]),
+            Paragraph(_safe_xml(displayed_count), styles["TableCellRight"]),
+            Paragraph(_safe_xml(displayed_raw), styles["TableCellRight"]),
+            Paragraph(_safe_xml(displayed_damp), styles["TableCellRight"]),
+            Paragraph(_safe_xml(displayed_cap_adj), styles["TableCellRight"]),
             contrib_p,
-            Paragraph(_safe_xml(expl, max_len=130), styles["TableCell"]),
+            Paragraph(_safe_xml(expl, max_len=None), styles["TableCell"]),
         ])
 
     # Reconciliation Totals Row
@@ -2068,26 +2929,27 @@ def _build_evidence_chain_table(
     rows.append([
         Paragraph("<b>CUMULATIVE TOTALS:</b>", styles["TableCellBold"]),
         Paragraph("<b>All Indicators</b>", styles["TableCellBold"]),
-        Paragraph("<b>—</b>", styles["TableCellBold"]),
-        Paragraph("<b>—</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{_safe_xml(total_raw_display)}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{_safe_xml(total_damp_display)}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{_safe_xml(total_cap_display)}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{_safe_xml(total_contrib_display)}</b>", styles["TableCellBold"]),
-        Paragraph(f"<b>{_safe_xml(recon_status_str)}</b>", styles["TableCellBold"]),
+        Paragraph("<b>—</b>", styles["TableCellBoldCenter"]),
+        Paragraph("<b>—</b>", styles["TableCellBoldRight"]),
+        Paragraph(f"<b>{_safe_xml(total_raw_display)}</b>", styles["TableCellBoldRight"]),
+        Paragraph(f"<b>{_safe_xml(total_damp_display)}</b>", styles["TableCellBoldRight"]),
+        Paragraph(f"<b>{_safe_xml(total_cap_display)}</b>", styles["TableCellBoldRight"]),
+        Paragraph(f"<b>{_safe_xml(total_contrib_display)}</b>", styles["TableCellBoldRight"]),
+        Paragraph(f"<b>{_safe_xml(recon_status_str, max_len=None)}</b>", styles["TableCellBold"]),
     ])
 
-    col_widths = [75, 75, 25, 22, 28, 28, 37, 45, 205]
-    ev_table = Table(rows, colWidths=col_widths, repeatRows=1)
+    col_widths = [64, 86, 26, 22, 26, 30, 36, 46, 204]
+    ev_table = Table(rows, colWidths=col_widths, repeatRows=1, splitByRow=1)
     ev_table.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
             ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 2),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-            ("LEFTPADDING", (0, 0), (-1, -1), 2.5),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 2.5),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            *_alternating_row_commands(len(rows), 1, len(rows) - 1),
             ("BACKGROUND", (0, -1), (-1, -1), COLOR_BG_ALT),
         ])
     )
@@ -2148,7 +3010,7 @@ def _build_limitations_and_recommendations(
     missing = risk_data.get("missing_evidence", [])
     recommendations = risk_data.get("recommended_actions", [])
 
-    story.append(Paragraph("8. FORENSIC LIMITATIONS & INCIDENT RESPONSE PLAYBOOK", styles["SectionHeader"]))
+    _add_section_header(story, "8. FORENSIC LIMITATIONS & INCIDENT RESPONSE PLAYBOOK", styles, min_space=125)
 
     # Two column table: Left = Missing Evidence / Limitations, Right = Recommendations
     missing_items: list[str] = []
@@ -2156,14 +3018,14 @@ def _build_limitations_and_recommendations(
         for m in missing:
             field = m.get("field", "unknown")
             reason = m.get("reason", "Verification not performed.")
-            missing_items.append(f"• <b>{_safe_xml(field)}:</b> {_safe_xml(reason)}")
+            missing_items.append(f"• <b>{_safe_xml(field)}:</b> {_safe_xml(reason, max_len=None)}")
     else:
         missing_items.append("• No critical analytical modules were reported missing or unverified.")
 
     rec_items: list[str] = []
     if recommendations:
         for r in recommendations:
-            rec_items.append(f"• {_safe_xml(r)}")
+            rec_items.append(f"• {_safe_xml(r, max_len=None)}")
     else:
         rec_items.append("• Maintain normal security hygiene; no urgent incident response actions triggered.")
 
@@ -2172,8 +3034,8 @@ def _build_limitations_and_recommendations(
 
     col_data = [
         [
-            Paragraph("<b>Missing Checks & Analysis Limitations</b>", styles["TableCellBold"]),
-            Paragraph("<b>Recommended Incident Response Triage</b>", styles["TableCellBold"]),
+            Paragraph("Missing Checks &amp; Analysis Limitations", styles["TableHeader"]),
+            Paragraph("Recommended Incident Response Triage", styles["TableHeader"]),
         ],
         [
             Paragraph(left_content, styles["TableCell"]),
@@ -2181,20 +3043,20 @@ def _build_limitations_and_recommendations(
         ],
     ]
 
-    t_col = Table(col_data, colWidths=[270, 270])
+    t_col = Table(col_data, colWidths=[270, 270], repeatRows=1, splitByRow=1)
     t_col.setStyle(
         TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), COLOR_BG_ALT),
+            ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_DARK),
             ("GRID", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 3),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-            ("LEFTPADDING", (0, 0), (-1, -1), 5),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
         ])
     )
     story.append(t_col)
-    story.append(Spacer(1, 6))
+    story.append(Spacer(1, 8))
     return story
 
 
@@ -2210,6 +3072,11 @@ def _build_body_excerpt(
 
     body_dict = email_data.get("body", {})
     body_text = body_dict.get("plain_text") or body_dict.get("plain") or email_data.get("body_text", "")
+    if (not body_text or not isinstance(body_text, str) or not body_text.strip()) and isinstance(body_dict.get("html"), str):
+        raw_html = body_dict.get("html") or ""
+        cleaned_html = re.sub(r"(?is)<(script|style).*?>.*?(</\1>)", " ", raw_html)
+        cleaned_html = re.sub(r"(?is)<[^>]+>", " ", cleaned_html)
+        body_text = " ".join(html.unescape(cleaned_html).split())
     if not body_text or not isinstance(body_text, str) or not body_text.strip():
         return story
 
@@ -2217,30 +3084,30 @@ def _build_body_excerpt(
     if len(excerpt) > max_chars:
         excerpt = excerpt[:max_chars] + "\n... [BODY EXCERPT TRUNCATED FOR SECURITY AND BREVITY]"
 
-    story.append(Paragraph("9. EXTRACTED MESSAGE BODY EXCERPT (INERT TEXT SNIPPET)", styles["SectionHeader"]))
+    _add_section_header(story, "9. EXTRACTED MESSAGE BODY EXCERPT (INERT TEXT SNIPPET)", styles, min_space=120)
 
     card = [
         [
             Paragraph(
                 "<b>[UNTRUSTED EMAIL CONTENT - INERT EXCERPT]</b><br/>"
-                f"<font name='Courier' size=6>{_safe_xml(excerpt)}</font>",
+                f"<font name='Courier' size=6.2>{_safe_xml(excerpt, max_len=None)}</font>",
                 styles["TableCell"],
             )
         ]
     ]
-    card_t = Table(card, colWidths=[USABLE_WIDTH])
+    card_t = Table(card, colWidths=[USABLE_WIDTH], splitByRow=1)
     card_t.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, -1), COLOR_BG_CARD),
             ("BOX", (0, 0), (-1, -1), 0.5, COLOR_BORDER),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ("LEFTPADDING", (0, 0), (-1, -1), 6),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 7),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 7),
         ])
     )
     story.append(card_t)
-    story.append(Spacer(1, 6))
+    story.append(Spacer(1, 8))
     return story
 
 
@@ -2262,6 +3129,8 @@ def generate_forensic_pdf(
     routing_result: Optional[dict[str, Any]] = None,
     ai_data: Optional[dict[str, Any]] = None,
     ai_result: Optional[dict[str, Any]] = None,
+    bec_data: Optional[dict[str, Any]] = None,
+    bec_result: Optional[dict[str, Any]] = None,
     risk_data: Optional[dict[str, Any]] = None,
     risk_result: Optional[dict[str, Any]] = None,
     case_id: Optional[str] = None,
@@ -2309,6 +3178,7 @@ def generate_forensic_pdf(
     url_data = url_data or url_result
     routing_data = routing_data or routing_result
     ai_data = ai_data or ai_result
+    bec_data = bec_data or bec_result
     risk_data = risk_data or risk_result
 
     # Unpack from unified analysis_results if supplied
@@ -2321,6 +3191,7 @@ def generate_forensic_pdf(
             url_data = url_data or analysis_results.get("url") or analysis_results.get("url_result")
             routing_data = routing_data or analysis_results.get("routing") or analysis_results.get("routing_result")
             ai_data = ai_data or analysis_results.get("ai") or analysis_results.get("ai_result")
+            bec_data = bec_data or analysis_results.get("bec_analysis") or analysis_results.get("bec") or analysis_results.get("bec_result")
             risk_data = risk_data or analysis_results.get("risk") or analysis_results.get("risk_result")
 
     # 2. Derive Risk Assessment if not explicitly provided
@@ -2375,15 +3246,16 @@ def generate_forensic_pdf(
         summary_text = risk_data.get("summary") or "Comprehensive forensic assessment performed."
 
     # Build Sections
-    story.extend(_build_header_card(case_id, timestamp_iso, risk_score, risk_level, verdict_title, styles))
-    story.extend(_build_executive_summary_box(summary_text, styles))
+    story.extend(_build_header_card(case_id, timestamp_iso, risk_score, risk_level, verdict_title, styles, ai_data=ai_data))
+    story.extend(_build_executive_summary_box(summary_text, styles, ai_data=ai_data, risk_data=risk_data, bec_data=bec_data))
     story.extend(_build_metadata_section(email_data, styles))
     story.extend(_build_pillars_summary_table(risk_data, styles))
     story.extend(_build_auth_section(auth_data, styles, email_data=email_data, risk_data=risk_data))
-    story.extend(_build_url_section(url_data, styles))
+    story.extend(_build_url_section(url_data, styles, risk_data=risk_data))
     story.extend(_build_attachment_section(email_data, styles, risk_data=risk_data))
     story.extend(_build_routing_section(routing_data, styles))
     story.extend(_build_ai_section(ai_data, styles))
+    story.extend(_build_bec_section(bec_data, styles))
     story.extend(_build_evidence_chain_table(risk_data, styles))
     story.extend(_build_limitations_and_recommendations(risk_data, styles))
 
@@ -2397,8 +3269,8 @@ def generate_forensic_pdf(
             pagesize=letter,
             leftMargin=PAGE_MARGIN,
             rightMargin=PAGE_MARGIN,
-            topMargin=PAGE_MARGIN,
-            bottomMargin=PAGE_MARGIN,
+            topMargin=40.0,
+            bottomMargin=42.0,
             title=f"Forensic Threat Report - {case_id or 'Artifact'}",
             author="SIH 2026 Email Threat Platform",
         )
@@ -2430,6 +3302,8 @@ def generate_email_forensic_report(
     *,
     case_id: Optional[str] = None,
     include_body_excerpt: bool = True,
+    allow_live_dns: bool = False,
+    allow_model_download: bool = False,
 ) -> dict[str, Any]:
     """
     End-to-end orchestration helper: Runs Modules 1 through 6 on an email file
@@ -2445,6 +3319,10 @@ def generate_email_forensic_report(
         Optional investigative case/reference identifier.
     include_body_excerpt : bool
         Whether to include a sanitized body snippet.
+    allow_live_dns : bool
+        Explicit authorization for live DNS queries (default: False).
+    allow_model_download : bool
+        Explicit authorization for Hugging Face model downloads (default: False).
 
     Returns
     -------
@@ -2470,11 +3348,18 @@ def generate_email_forensic_report(
         except Exception:
             raw_bytes = b""
 
-    auth = verify_authentication(parsed, raw_bytes=raw_bytes)
+    auth = verify_authentication(
+        parsed, raw_bytes=raw_bytes, allow_live_dns=allow_live_dns
+    )
     urls = analyze_urls(parsed.get("urls", []))
     routing = analyze_email_routing(parsed.get("received_headers", []), raw_bytes=raw_bytes)
-    body_text = parsed.get("body", {}).get("plain_text") or parsed.get("body_text", "")
-    ai = analyze_email_text(body_text)
+    ai = analyze_email_text(
+        parsed,
+        config={
+            "local_files_only": not bool(allow_model_download),
+            "allow_model_download": bool(allow_model_download),
+        },
+    )
 
     # 3. Module 6: Risk Scorer
     risk = calculate_email_risk(

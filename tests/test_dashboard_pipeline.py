@@ -40,6 +40,26 @@ PLAIN_TEXT_SAMPLE = os.path.join(SAMPLES_DIR, "plain_text.eml")
 DKIM_SIGNED_SAMPLE = os.path.join(SAMPLES_DIR, "dkim_signed.eml")
 
 
+def run_pipeline_with_deterministic_dns(*args, **kwargs):
+    """Run the real pipeline and auth verifier with DNS responses fixed for tests."""
+    from auth_verifier import verify_authentication as real_verify_authentication
+
+    def verify_with_offline_dns(parsed_email, raw_bytes, dkim_dnsfunc=None, **v_kwargs):
+        return real_verify_authentication(
+            parsed_email,
+            raw_bytes,
+            dkim_dnsfunc=lambda name, timeout=5: None,
+            dns_txt_func=lambda domain: ([], "none", "NXDOMAIN"),
+        )
+
+    with (
+        patch("dashboard_pipeline.verify_authentication", side_effect=verify_with_offline_dns),
+        patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected live DNS lookup")),
+        patch("auth_verifier.dkim.get_txt", side_effect=AssertionError("Unexpected live DKIM lookup")),
+    ):
+        return run_forensic_pipeline(*args, **kwargs)
+
+
 class TestDashboardPipelineBasics(unittest.TestCase):
     """Test validation and contract guarantees of dashboard_pipeline."""
 
@@ -86,7 +106,7 @@ class TestDashboardPipelineExecution(unittest.TestCase):
 
     def test_run_pipeline_with_phishing_sample_filepath(self):
         """Execute pipeline on phishing_sample.eml by file path."""
-        res = run_forensic_pipeline(PHISHING_SAMPLE, case_id="CASE-TEST-001")
+        res = run_pipeline_with_deterministic_dns(PHISHING_SAMPLE, case_id="CASE-TEST-001")
 
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["case_id"], "CASE-TEST-001")
@@ -130,7 +150,7 @@ class TestDashboardPipelineExecution(unittest.TestCase):
         with open(MULTIPART_SAMPLE, "rb") as fh:
             sample_bytes = fh.read()
 
-        res = run_forensic_pipeline(
+        res = run_pipeline_with_deterministic_dns(
             sample_bytes,
             original_filename="multipart_upload.eml",
             case_id="UPLOAD-TEST-999",
@@ -189,7 +209,7 @@ class TestDashboardPipelineDKIMFixture(unittest.TestCase):
         """The exact bundled samples/dkim_signed.eml passes DKIM verification through the pipeline."""
         from auth_verifier import verify_authentication as real_verify_authentication
 
-        def verify_with_deterministic_dmarc(parsed_email, raw_bytes, dkim_dnsfunc=None):
+        def verify_with_deterministic_dmarc(parsed_email, raw_bytes, dkim_dnsfunc=None, **v_kwargs):
             def offline_dns(domain):
                 if domain == "_dmarc.example.com":
                     return ["v=DMARC1; p=none"], "retrieved", None
@@ -226,8 +246,10 @@ class TestDashboardPipelineDKIMFixture(unittest.TestCase):
         resolver = resolve_demo_fixture_dkim_dns(tampered_bytes)
         self.assertIsNone(resolver)
 
-        # Pipeline execution falls back to live DNS, receiving the live empty key (permerror)
-        res = run_forensic_pipeline(tampered_bytes, original_filename="tampered_dkim.eml")
+        # Pipeline runs the real verifier with deterministic no-key DNS responses.
+        res = run_pipeline_with_deterministic_dns(
+            tampered_bytes, original_filename="tampered_dkim.eml"
+        )
         self.assertEqual(res["status"], "success")
         self.assertIsNotNone(res["auth_result"])
         dkim_res = res["auth_result"]["dkim"]
@@ -256,7 +278,9 @@ class TestDashboardPipelineDKIMFixture(unittest.TestCase):
         )
         self.assertIsNotNone(broken_resolver)
 
-        res = verify_authentication(parsed, self.fixture_bytes, dkim_dnsfunc=broken_resolver)
+        with patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected live DNS lookup")), \
+             patch("auth_verifier.dkim.get_txt", side_effect=AssertionError("Unexpected live DKIM lookup")):
+            res = verify_authentication(parsed, self.fixture_bytes, dkim_dnsfunc=broken_resolver)
         self.assertEqual(res["dkim"]["overall_result"], "permerror")
         sig = res["dkim"]["signatures"][0]
         self.assertEqual(sig["result"], "permerror")
@@ -275,12 +299,425 @@ class TestDashboardPipelineDKIMFixture(unittest.TestCase):
         )
         self.assertIsNotNone(corrupt_resolver)
 
-        res = verify_authentication(parsed, self.fixture_bytes, dkim_dnsfunc=corrupt_resolver)
+        with patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected live DNS lookup")), \
+             patch("auth_verifier.dkim.get_txt", side_effect=AssertionError("Unexpected live DKIM lookup")):
+            res = verify_authentication(parsed, self.fixture_bytes, dkim_dnsfunc=corrupt_resolver)
         self.assertEqual(res["dkim"]["overall_result"], "permerror")
         sig = res["dkim"]["signatures"][0]
         self.assertEqual(sig["result"], "permerror")
         self.assertFalse(sig["public_key_retrieved"])
         self.assertIn("malformed", sig["error"].lower())
+
+
+class TestStage1HybridAndAIIntegration(unittest.TestCase):
+    """Regression tests for Stage 1 offline-first hybrid defaults and full email AI input."""
+
+    def test_pipeline_default_offline_makes_zero_dns_or_http_calls(self):
+        """Default run_forensic_pipeline performs zero live DNS or HuggingFace HTTP requests."""
+        with patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected live DNS")), \
+             patch("auth_verifier.dkim.get_txt", side_effect=AssertionError("Unexpected live DKIM DNS")), \
+             patch("urllib.request.urlopen", side_effect=AssertionError("Unexpected HTTP request")):
+            res = run_forensic_pipeline(PHISHING_SAMPLE, case_id="CASE-OFFLINE-DEFAULT")
+
+        self.assertEqual(res["status"], "success")
+        self.assertFalse(res["pipeline_metadata"]["allow_live_dns"])
+        self.assertFalse(res["pipeline_metadata"]["allow_model_download"])
+        self.assertEqual(res["auth_result"]["spf"]["dns_policy"]["lookup_result"], "not_checked")
+        self.assertEqual(res["auth_result"]["dmarc"]["result"], "not_checked")
+        self.assertTrue(res["ai_result"]["model_metadata"]["local_files_only"])
+
+    def test_pipeline_passes_subject_and_html_only_to_ai_without_attachments(self):
+        """Pipeline passes full parsed_email (Subject + HTML-only fallback) to analyze_email_text."""
+        html_only_eml = (
+            b"From: Billing <billing@example.com>\r\n"
+            b"To: user@example.org\r\n"
+            b"Subject: URGENT Account Verification Required\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b"Content-Type: multipart/mixed; boundary=\"B1\"\r\n\r\n"
+            b"--B1\r\n"
+            b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+            b"<html><body><script>bad()</script><p>Confirm password immediately.</p></body></html>\r\n"
+            b"--B1\r\n"
+            b"Content-Type: application/octet-stream; name=\"invoice.pdf.exe\"\r\n"
+            b"Content-Disposition: attachment; filename=\"invoice.pdf.exe\"\r\n\r\n"
+            b"MZ_FAKE_PAYLOAD_BYTES\r\n"
+            b"--B1--\r\n"
+        )
+        captured_inputs = []
+        from ai_text_analyzer import analyze_email_text as real_analyze_ai
+
+        def spy_ai(email_data, config=None):
+            captured_inputs.append((email_data, config))
+            return real_analyze_ai(
+                email_data,
+                config={
+                    **(config or {}),
+                    "custom_classifier": lambda txt: {
+                        "predicted_index": 1,
+                        "raw_label": "LABEL_1",
+                        "confidence": 0.92,
+                        "probabilities": {"LABEL_0": 0.08, "LABEL_1": 0.92},
+                        "is_truncated": False,
+                    },
+                },
+            )
+
+        with patch("dashboard_pipeline.analyze_email_text", side_effect=spy_ai), \
+             patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected live DNS")):
+            res = run_forensic_pipeline(html_only_eml, original_filename="html_att.eml")
+
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(len(captured_inputs), 1)
+        passed_obj, passed_cfg = captured_inputs[0]
+        self.assertIsInstance(passed_obj, dict)
+        self.assertTrue(passed_cfg["local_files_only"])
+        self.assertEqual(res["ai_result"]["text_extracted"]["subject"], "URGENT Account Verification Required")
+        self.assertEqual(res["ai_result"]["text_extracted"]["text_source"], "html_stripped")
+        self.assertIn("Confirm password immediately.", res["ai_result"]["text_extracted"]["body_preview"])
+        self.assertNotIn("MZ_FAKE_PAYLOAD_BYTES", res["ai_result"]["text_extracted"]["body_preview"])
+
+    def test_pipeline_forwards_explicit_opt_in_flags(self):
+        """Explicit allow_live_dns and allow_model_download flags reach auth_verifier and ai_text_analyzer."""
+        seen_auth_kwargs = []
+        seen_ai_cfg = []
+
+        def fake_auth(parsed_email, raw_bytes=b"", **kwargs):
+            seen_auth_kwargs.append(kwargs)
+            return {
+                "overall_result": "not_checked",
+                "spf": {"independent_result": "not_checked", "dns_policy": {"lookup_result": "not_checked"}},
+                "dkim": {"overall_result": "none", "signatures": []},
+                "dmarc": {"result": "not_checked", "dns_lookup": {"lookup_result": "not_checked"}},
+                "warnings": [],
+            }
+
+        def fake_ai(email_data, config=None):
+            seen_ai_cfg.append(config)
+            return {
+                "analysis_status": "unavailable",
+                "classification": {"semantic_verdict": "unknown", "confidence": None},
+                "model_metadata": {"model_status": "unavailable", "local_files_only": False},
+                "warnings": [],
+            }
+
+        with patch("dashboard_pipeline.verify_authentication", side_effect=fake_auth), \
+             patch("dashboard_pipeline.analyze_email_text", side_effect=fake_ai):
+            res = run_forensic_pipeline(
+                PLAIN_TEXT_SAMPLE,
+                allow_live_dns=True,
+                allow_model_download=True,
+            )
+
+        self.assertEqual(res["status"], "success")
+        self.assertTrue(seen_auth_kwargs[0]["allow_live_dns"])
+        self.assertFalse(seen_ai_cfg[0]["local_files_only"])
+        self.assertTrue(seen_ai_cfg[0]["allow_model_download"])
+        self.assertTrue(res["pipeline_metadata"]["allow_live_dns"])
+        self.assertTrue(res["pipeline_metadata"]["allow_model_download"])
+
+    def test_demo_resolver_blocks_other_selectors_when_live_dns_disabled(self):
+        """Demo DKIM resolver never calls dkim.get_txt for unknown selectors when allow_live_dns=False."""
+        with open(DKIM_SIGNED_SAMPLE, "rb") as fh:
+            raw = fh.read()
+        resolver = resolve_demo_fixture_dkim_dns(raw, allow_live_dns=False)
+        self.assertIsNotNone(resolver)
+        with patch("dkim.get_txt", side_effect=AssertionError("Should not call dkim.get_txt")):
+            self.assertIsNone(resolver(b"other._domainkey.example.com", 5.0))
+
+    def test_recommended_actions_consistent_across_normal_and_fallback_paths(self):
+        """Normal and risk-scorer fallback pipeline outputs standardize on 'recommended_actions' for UI and PDF."""
+        from dashboard_pipeline import build_dashboard_view_data
+
+        normal_res = run_pipeline_with_deterministic_dns(PHISHING_SAMPLE)
+        self.assertIn("recommended_actions", normal_res["risk_report"])
+        self.assertNotIn("recommendations", normal_res["risk_report"])
+        normal_view = build_dashboard_view_data(normal_res)
+        self.assertEqual(normal_view["recommended_actions"], normal_res["risk_report"]["recommended_actions"])
+        self.assertGreater(len(normal_view["recommended_actions"]), 0)
+
+        with patch("dashboard_pipeline.calculate_email_risk", side_effect=RuntimeError("Scorer crash")), \
+             patch("auth_verifier.dns.resolver.resolve", side_effect=AssertionError("Unexpected live DNS")), \
+             patch("auth_verifier.dkim.get_txt", side_effect=AssertionError("Unexpected live DKIM DNS")):
+            fallback_res = run_forensic_pipeline(PLAIN_TEXT_SAMPLE)
+
+        self.assertEqual(fallback_res["status"], "success")
+        self.assertIn("recommended_actions", fallback_res["risk_report"])
+        self.assertNotIn("recommendations", fallback_res["risk_report"])
+        self.assertEqual(fallback_res["risk_report"]["recommended_actions"], ["Investigate email parsing errors."])
+        fallback_view = build_dashboard_view_data(fallback_res)
+        self.assertEqual(fallback_view["recommended_actions"], ["Investigate email parsing errors."])
+
+    def test_fatal_parse_error_aborts_pipeline_with_error_status(self):
+        """Fatal parser errors with empty raw_headers abort cleanly with status='error'."""
+        with patch("dashboard_pipeline.parse_email_file") as mock_parse:
+            mock_parse.return_value = {
+                "headers": {"raw_headers": []},
+                "email_metadata": {},
+                "received_headers": [],
+                "urls": [],
+                "attachments": [],
+                "errors": ["Corrupt message framing error"],
+                "parse_warnings": [],
+            }
+            res = run_forensic_pipeline(b"corrupt", original_filename="bad.eml")
+
+        self.assertEqual(res["status"], "error")
+        self.assertIsNone(res["risk_report"])
+        self.assertIn("Corrupt message framing error", res["errors"])
+
+    def test_pipeline_forwards_trusted_hosts_geoip_and_surfaces_anomalies_and_reply_to(self):
+        """Pipeline accepts optional trusted_hosts/geoip_db_path, strips scripts in HTML preview, and exposes Reply-To."""
+        from dashboard_pipeline import build_dashboard_view_data, extract_safe_email_preview
+
+        crafted_eml = (
+            b"From: \"Bank Alert\" <alert@evil.example>\r\n"
+            b"Reply-To: collect@other-evil.example\r\n"
+            b"To: user@victim.example\r\n"
+            b"Subject: Urgent check https://evil.example/login\r\n"
+            b"Received: from relay1 ([10.0.0.5]) by mx.victim.example; Mon, 20 Oct 2026 10:05:00 +0000\r\n"
+            b"Received: from edge ([93.184.216.34]) by relay1; Mon, 20 Oct 2026 10:00:00 +0000\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+            b"<html><style>.a{color:red}</style><body><script>evilCode()</script><p>Verify account now.</p></body></html>\r\n"
+        )
+        res = run_pipeline_with_deterministic_dns(
+            crafted_eml,
+            original_filename="crafted.eml",
+            trusted_hosts=["mx.victim.example"],
+            geoip_db_path="C:/missing/GeoLite2-City.mmdb",
+        )
+        self.assertEqual(res["status"], "success")
+        self.assertTrue(res["pipeline_metadata"]["trusted_hosts_configured"])
+        self.assertTrue(res["pipeline_metadata"]["geoip_db_configured"])
+        self.assertEqual(res["safe_preview"]["reply_to"], "collect@other-evil.example")
+        self.assertNotIn("evilCode", res["safe_preview"]["body_preview"])
+        self.assertIn("Verify account now.", res["safe_preview"]["body_preview"])
+        self.assertEqual(res["routing_result"]["hops"][0]["trust_label"], "verified_by_configured_source")
+        self.assertEqual(res["routing_result"]["geolocation_summary"]["provider_used"], "OfflineGeoIPProvider (unavailable)")
+
+        view = build_dashboard_view_data(res)
+        self.assertEqual(view["hop_rows"][0]["Trust Label"], "verified_by_configured_source")
+        self.assertIn("Anomalies", view["hop_rows"][0])
+
+
+class TestDashboardPipelineBECIntegration(unittest.TestCase):
+    """Phase 4B-2 tests for orthogonal BEC integration inside run_forensic_pipeline."""
+
+    REQUIRED_BEC_KEYS = {
+        "analysis_status",
+        "bec_risk_level",
+        "detected_patterns",
+        "rule_evaluations",
+        "triggered_rules",
+        "corroborated_evidence",
+        "identity_observations",
+        "contextual_modifiers",
+        "escalation_recommended",
+        "limitations",
+    }
+
+    def test_genuine_gift_card_bec_sample_and_low_composite_escalation_separation(self):
+        """Gift-card BEC sets bec_risk_level='high' & escalation_recommended=True even when composite score is LOW/NONE."""
+        gift_card_eml = (
+            b"From: \"CEO Robert Mercer\" <ceo.private99@acme.example>\r\n"
+            b"Reply-To: \"Gift Desk\" <collector.task88@gmail.com>\r\n"
+            b"To: finance@acme.example\r\n"
+            b"Subject: Quick discreet favor\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            b"Are you at your desk right now? Buy 5 Apple gift cards ASAP and email me photos of the codes.\r\n"
+            b"Keep this strictly confidential between us.\r\n"
+        )
+        # Stub AI unavailable so composite score stays 0/100 (NONE/LOW) with zero URLs/attachments
+        unavailable_ai = {
+            "analysis_status": "unavailable",
+            "model_metadata": {"model_status": "unavailable", "local_files_only": True},
+            "classification": {"semantic_verdict": "unknown", "confidence": None},
+            "warnings": ["offline test stub"],
+        }
+        with patch("dashboard_pipeline.analyze_email_text", return_value=unavailable_ai):
+            res = run_pipeline_with_deterministic_dns(gift_card_eml, original_filename="gift_bec.eml")
+
+        self.assertEqual(res["status"], "success")
+        self.assertIn("bec_analyzer", res["pipeline_metadata"]["modules_executed"])
+        bec = res["bec_analysis"]
+        self.assertIsInstance(bec, dict)
+        self.assertTrue(self.REQUIRED_BEC_KEYS.issubset(set(bec.keys())))
+        self.assertEqual(bec["analysis_status"], "completed")
+        self.assertEqual(bec["bec_risk_level"], "high")
+        self.assertTrue(bec["escalation_recommended"])
+        self.assertIn("gift_card_scam", bec["detected_patterns"])
+
+        # BEC escalation remains separate: composite risk score stays LOW/NONE and budgets untouched
+        self.assertLessEqual(res["risk_report"]["risk_score"], 25)
+        # Raw email addresses & local-parts are not leaked in bec_analysis observations
+        import json
+        bec_json = json.dumps(bec)
+        self.assertNotIn("ceo.private99", bec_json)
+        self.assertNotIn("collector.task88", bec_json)
+        self.assertNotIn("subscore", bec)
+
+    def test_payment_diversion_sample_in_pipeline(self):
+        """Vendor payment diversion + thread hijack + Reply-To divergence detected in pipeline output."""
+        pay_eml = (
+            b"From: \"Vendor AR\" <ar@supplier.example>\r\n"
+            b"Reply-To: <ar-desk@supplier-pay.example>\r\n"
+            b"To: ap@acme.example\r\n"
+            b"Subject: Re: Invoice 9912 Wire Instructions\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            b"We changed our bank account 123456789012 due to audit. Redirect today's ACH payment to our new beneficiary.\r\n"
+        )
+        res = run_pipeline_with_deterministic_dns(pay_eml, original_filename="pay_div.eml")
+        self.assertEqual(res["status"], "success")
+        bec = res["bec_analysis"]
+        self.assertEqual(bec["bec_risk_level"], "high")
+        self.assertTrue(bec["escalation_recommended"])
+        self.assertIn("payment_diversion", bec["detected_patterns"])
+        import json
+        bec_json = json.dumps(bec)
+        self.assertNotIn("123456789012", bec_json)
+        self.assertIn("[REDACTED-DIGITS]", bec_json)
+
+    def test_benign_ordinary_email_has_none_bec_and_no_escalation(self):
+        """Normal internal correspondence produces bec_risk_level='none' and escalation_recommended=False."""
+        res = run_pipeline_with_deterministic_dns(PLAIN_TEXT_SAMPLE)
+        self.assertEqual(res["status"], "success")
+        bec = res["bec_analysis"]
+        self.assertTrue(self.REQUIRED_BEC_KEYS.issubset(set(bec.keys())))
+        self.assertEqual(bec["analysis_status"], "completed")
+        self.assertEqual(bec["bec_risk_level"], "none")
+        self.assertFalse(bec["escalation_recommended"])
+        self.assertEqual(bec["detected_patterns"], [])
+
+    def test_legitimate_external_executive_with_separate_reply_to(self):
+        """External partner CEO with benign separate Reply-To stays 'none' even when trusted_org_domains set."""
+        ext_exec_eml = (
+            b"From: \"CEO Jane\" <jane@partnerco.example>\r\n"
+            b"Reply-To: events@partnerco-events.example\r\n"
+            b"To: bob@acme.example\r\n"
+            b"Subject: Annual Summit Invite\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            b"Join our annual industry tech summit next month!\r\n"
+        )
+        res = run_pipeline_with_deterministic_dns(
+            ext_exec_eml,
+            original_filename="ext_exec.eml",
+            trusted_org_domains=["acme.example"],
+        )
+        bec = res["bec_analysis"]
+        self.assertEqual(bec["bec_risk_level"], "none")
+        self.assertFalse(bec["escalation_recommended"])
+        self.assertEqual(bec["identity_observations"]["configured_trusted_org_domains"], ["acme.example"])
+        self.assertTrue(res["pipeline_metadata"]["trusted_org_domains_configured"])
+
+    def test_lookalike_sender_benign_content_respects_explicit_trusted_org_domains_only(self):
+        """To/Cc domains are never promoted to trusted_org_domains; only explicit config triggers uncorroborated lookalike."""
+        look_eml = (
+            b"From: \"Billing\" <ap@n0rthstar.example>\r\n"
+            b"To: finance@northstar.example\r\n"
+            b"Subject: Monthly summary\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            b"Please find our monthly service summary attached.\r\n"
+        )
+        # Without explicit trusted_org_domains -> NONE, never inferred from To: northstar.example
+        res_unconf = run_pipeline_with_deterministic_dns(look_eml, original_filename="look_unconf.eml")
+        self.assertEqual(res_unconf["bec_analysis"]["bec_risk_level"], "none")
+        self.assertFalse(res_unconf["bec_analysis"]["escalation_recommended"])
+        self.assertEqual(res_unconf["bec_analysis"]["identity_observations"]["configured_trusted_org_domains"], [])
+        self.assertFalse(res_unconf["pipeline_metadata"]["trusted_org_domains_configured"])
+
+        # With explicit trusted_org_domains=["northstar.example"] -> detected at MEDIUM (not HIGH)
+        res_conf = run_pipeline_with_deterministic_dns(
+            look_eml,
+            original_filename="look_conf.eml",
+            trusted_org_domains=["northstar.example"],
+        )
+        self.assertEqual(res_conf["bec_analysis"]["bec_risk_level"], "medium")
+        self.assertIn(
+            "BEC_LOOKALIKE_SENDER_DOMAIN",
+            {r["rule_id"] for r in res_conf["bec_analysis"]["triggered_rules"]},
+        )
+
+    def test_bec_exception_and_malformed_return_never_crash_or_claim_safe(self):
+        """BEC failure sets explicit 'unavailable' status/level (never 'none') while preserving ordinary analysis."""
+        with patch("dashboard_pipeline.analyze_bec_indicators", side_effect=RuntimeError("Simulated BEC crash")):
+            res_exc = run_pipeline_with_deterministic_dns(PHISHING_SAMPLE, case_id="CASE-BEC-ERR")
+
+        self.assertEqual(res_exc["status"], "success")
+        self.assertEqual(res_exc["risk_report"]["risk_score"], 85)
+        self.assertNotIn("bec_analyzer", res_exc["pipeline_metadata"]["modules_executed"])
+        self.assertTrue(any("BEC analyzer encountered an internal error" in e for e in res_exc["errors"]))
+        bec = res_exc["bec_analysis"]
+        self.assertEqual(bec["analysis_status"], "unavailable")
+        self.assertNotEqual(bec["bec_risk_level"], "none")
+        self.assertEqual(bec["bec_risk_level"], "unavailable")
+        self.assertTrue(any("does NOT indicate this message is safe" in l for l in bec["limitations"]))
+
+        # Malformed non-dict return is also flagged as unavailable, never 'none'
+        with patch("dashboard_pipeline.analyze_bec_indicators", return_value="invalid-payload"):
+            res_bad = run_pipeline_with_deterministic_dns(PLAIN_TEXT_SAMPLE)
+        self.assertEqual(res_bad["status"], "success")
+        self.assertEqual(res_bad["bec_analysis"]["analysis_status"], "unavailable")
+        self.assertEqual(res_bad["bec_analysis"]["bec_risk_level"], "unavailable")
+
+    def test_malformed_optional_bec_config_handled_with_warnings(self):
+        """Malformed trusted_org_domains or bec_config degrades safely with warnings without crashing."""
+        res = run_pipeline_with_deterministic_dns(
+            PLAIN_TEXT_SAMPLE,
+            trusted_org_domains=12345,  # type: ignore[arg-type]
+            bec_config="invalid-config",  # type: ignore[arg-type]
+        )
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["bec_analysis"]["analysis_status"], "completed")
+        self.assertFalse(res["pipeline_metadata"]["trusted_org_domains_configured"])
+        warn_text = " ".join(res["warnings"]).lower()
+        self.assertIn("bec_config", warn_text)
+        self.assertIn("trusted_org_domains", warn_text)
+
+    def test_same_parsed_email_reused_without_reparsing_and_scoring_invariant(self):
+        """Pipeline parses once, forwards exact parsed_email to BEC, and preserves 5-pillar scores & formulas."""
+        from email_parser import parse_email_file as real_parse
+
+        captured_args = []
+        from bec_analyzer import analyze_bec_indicators as real_bec
+
+        def spy_bec(parsed_obj, config=None):
+            captured_args.append((parsed_obj, config))
+            return real_bec(parsed_obj, config=config)
+
+        with patch("dashboard_pipeline.parse_email_file", wraps=real_parse) as mock_parse, \
+             patch("dashboard_pipeline.analyze_bec_indicators", side_effect=spy_bec):
+            res_normal = run_pipeline_with_deterministic_dns(PHISHING_SAMPLE)
+
+        with patch("dashboard_pipeline.analyze_bec_indicators", side_effect=RuntimeError("Disabled")):
+            res_no_bec = run_pipeline_with_deterministic_dns(PHISHING_SAMPLE)
+
+        # Single parse only, exact parsed_email object identity reused
+        self.assertEqual(mock_parse.call_count, 1)
+        self.assertEqual(len(captured_args), 1)
+        self.assertIs(captured_args[0][0], res_normal["parsed_email"])
+
+        # Five-pillar composite score, pillar budgets, and reconciliation are 100% invariant
+        self.assertEqual(res_normal["risk_report"]["risk_score"], res_no_bec["risk_report"]["risk_score"])
+        self.assertEqual(res_normal["risk_report"]["risk_level"], res_no_bec["risk_report"]["risk_level"])
+        self.assertEqual(
+            res_normal["risk_report"]["scoring_metadata"]["mathematical_reconciliation"],
+            res_no_bec["risk_report"]["scoring_metadata"]["mathematical_reconciliation"],
+        )
+        expected_caps = {
+            "identity_authentication": 35,
+            "url_threats": 35,
+            "ai_content_analysis": 25,
+            "routing_transport": 15,
+            "attachment_threats": 35,
+        }
+        actual_caps = {
+            k: v["max_possible"] for k, v in res_normal["risk_report"]["pillar_scores"].items()
+        }
+        self.assertEqual(actual_caps, expected_caps)
 
 
 if __name__ == "__main__":
