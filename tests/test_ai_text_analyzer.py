@@ -555,5 +555,61 @@ class TestReportSchemaAndJSONSerialization(unittest.TestCase):
         self.assertIn("raw_model_output", json_str)
 
 
+class TestAIOutputPolicyAndFinancialFalsePositiveGuard(unittest.TestCase):
+    """Verify the 5 explicit output policies and routine financial-statement guard."""
+
+    def _phish_stub(self, conf=0.9989, raw_label="LABEL_1", idx=1):
+        return lambda text: {
+            "predicted_index": idx,
+            "raw_label": raw_label,
+            "confidence": conf,
+            "probabilities": {"LABEL_0": round(1 - conf, 4), raw_label: conf},
+            "is_truncated": False,
+        }
+
+    def test_routine_financial_statement_label1_downgraded_to_uncertain(self):
+        for body in (
+            "Subject: ICICI Bank Monthly Demat Account Charge Statement\n\nDear Customer, Your monthly Demat statement for DP ID 123456 shows total maintenance charges of Rs 59.00. No action is required. Never share your OTP, PIN, or password with anyone.",
+            "Subject: Transaction Confirmation & Payment Receipt\n\nYour payment receipt for order #4412 is attached for your records.",
+            "Subject: University Examination Timetable Notice\n\nPlease review the updated semester examination schedule on the university portal.",
+        ):
+            with self.subTest(snippet=body[:45]):
+                rep = analyze_email_text(body, config={"custom_classifier": self._phish_stub()})
+                self.assertEqual(rep["raw_model_output"]["raw_label"], "LABEL_1")
+                self.assertEqual(rep["output_policy"], "UNCERTAIN")
+                self.assertEqual(rep["classification"]["output_policy"], "UNCERTAIN")
+                self.assertEqual(rep["classification"]["semantic_verdict"], "uncertain")
+                self.assertEqual(rep["risk_indication"], "inconclusive")
+
+    def test_genuine_phishing_with_intent_cues_produces_phishing_detected(self):
+        rep = analyze_email_text(
+            "Subject: URGENT Account Suspended\n\nSuspicious activity detected on your account. Click here to verify your credentials and share your OTP within 24 hours.",
+            config={"custom_classifier": self._phish_stub()},
+        )
+        self.assertEqual(rep["output_policy"], "PHISHING INDICATORS DETECTED")
+        self.assertEqual(rep["classification"]["semantic_verdict"], VERDICT_PHISHING)
+        self.assertTrue(rep["intent_analysis"]["intent_corroborated"])
+        self.assertEqual(rep["risk_indication"], "high")
+
+    def test_output_policy_covers_unavailable_unsupported_and_no_strong_phishing(self):
+        rep_unavail = analyze_email_text(
+            "Hello",
+            config={"model_loader": lambda **kw: (None, None, MODEL_STATUS_UNAVAILABLE, "Missing weights")},
+        )
+        self.assertEqual(rep_unavail["output_policy"], "MODEL UNAVAILABLE")
+
+        rep_unsupported = analyze_email_text(
+            "Ambiguous text",
+            config={"custom_classifier": self._phish_stub(conf=0.88, raw_label="LABEL_9", idx=9)},
+        )
+        self.assertEqual(rep_unsupported["output_policy"], "UNSUPPORTED MODEL LABELS")
+
+        rep_benign = analyze_email_text(
+            "Team meeting moved to 3 PM.",
+            config={"custom_classifier": self._phish_stub(conf=0.95, raw_label="LABEL_0", idx=0)},
+        )
+        self.assertEqual(rep_benign["output_policy"], "NO STRONG PHISHING INDICATORS DETECTED")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -447,7 +447,8 @@ class TestCrossVectorSynergyBonus(unittest.TestCase):
     """Test synergy bonus applied when multiple independent high-severity pillars trigger."""
 
     def test_multi_vector_synergy_triggers(self):
-        # High URL threat + AI phishing verdict = synergy bonus (+10)
+        # Uncalibrated AI + single URL vector must NOT award synergy (+0);
+        # two independent strong technical vectors (high URL + high Identity/Auth) award +10 synergy.
         url_threat = {
             "risk_score": 60,
             "high_risk_urls": 1,
@@ -458,11 +459,18 @@ class TestCrossVectorSynergyBonus(unittest.TestCase):
             "confidence": 0.95,
             "model_status": "loaded",
         }
-        res = calculate_email_risk(url_result=url_threat, ai_result=ai_phish)
+        res_ai_only = calculate_email_risk(url_result=url_threat, ai_result=ai_phish)
+        self.assertEqual(res_ai_only["scoring_metadata"]["synergy_bonus"], 0)
+
+        auth_fail = {
+            "dkim": {"overall_result": "fail"},
+            "dmarc": {"result": "fail", "policy": {"p": "reject"}},
+        }
+        res = calculate_email_risk(auth_result=auth_fail, url_result=url_threat, ai_result=ai_phish)
         synergy_ev = [e for e in result_ev if e["indicator"] == "cross_vector_synergy"] if (result_ev := res["evidence"]) else []
         self.assertEqual(len(synergy_ev), 1)
         self.assertEqual(synergy_ev[0]["contribution"], 10)
-        self.assertGreaterEqual(res["risk_score"], 45)
+        self.assertGreaterEqual(res["risk_score"], 65)
 
 
 class TestMalformedAndIncompleteInputs(unittest.TestCase):
@@ -1576,7 +1584,7 @@ class TestAttachmentRiskScoring(unittest.TestCase):
         self.assertEqual(risk["risk_level"], "low")
 
     def test_attachment_synergy_with_phishing_text(self):
-        """Attachment threat (>= 15 pts) synergizes with AI phishing text (>= 15 pts) for +10 bonus."""
+        """Attachment threat (>= 20 pts) does NOT synergize with uncalibrated AI alone, but synergizes with auth failure."""
         parsed = {
             "headers": {"subject": "Urgent Action Required", "from": "support@service.com"},
             "attachments": [
@@ -1592,7 +1600,11 @@ class TestAttachmentRiskScoring(unittest.TestCase):
         }
         ai_data = {"verdict": "phishing", "confidence": 0.95, "model_status": "loaded"}
 
-        risk = calculate_email_risk(parsed_email=parsed, ai_result=ai_data)
+        risk_ai_only = calculate_email_risk(parsed_email=parsed, ai_result=ai_data)
+        self.assertEqual(risk_ai_only["scoring_metadata"]["synergy_bonus"], 0)
+
+        auth_fail = {"dkim": {"overall_result": "fail"}}
+        risk = calculate_email_risk(parsed_email=parsed, auth_result=auth_fail, ai_result=ai_data)
         meta = risk["scoring_metadata"]
         self.assertEqual(meta["synergy_bonus"], 10)
         self.assertTrue(any(e["id"] == "CROSS_VECTOR_SYNERGY_BONUS" for e in risk["evidence"]))
@@ -1830,6 +1842,86 @@ class TestAttachmentRiskScoring(unittest.TestCase):
         )
         self.assertIn("2 successful authentication check(s) verified", risk["summary"])
         self.assertIn("1 benign heuristic signal(s) observed", risk["summary"])
+
+
+class TestAuthStatusesAndUncertainAIScoring(unittest.TestCase):
+    """Verify full 7-status auth preservation, uncertain AI handling, and From==Return-Path non-mitigation."""
+
+    def test_all_missing_and_error_auth_statuses_remain_neutral_zero_score(self):
+        for status_val in ("not_checked", "none", "error", "temperror", "permerror", "not_applicable"):
+            with self.subTest(auth_status=status_val):
+                risk = calculate_email_risk(
+                    auth_result={
+                        "spf": {"independent_result": status_val},
+                        "dkim": {"overall_result": status_val},
+                        "dmarc": {"result": status_val},
+                    }
+                )
+                self.assertEqual(risk["pillar_scores"]["identity_authentication"]["score"], 0)
+                self.assertEqual(risk["risk_score"], 0)
+
+    def test_from_matching_return_path_does_not_grant_cryptographic_mitigation(self):
+        risk = calculate_email_risk(
+            parsed_email={
+                "email_metadata": {"from": "notify@example.org", "return_path": "notify@example.org"},
+                "attachments": [],
+            },
+            auth_result={
+                "spf": {"independent_result": "not_checked"},
+                "dkim": {"overall_result": "not_checked"},
+                "dmarc": {"result": "not_checked"},
+            },
+        )
+        self.assertEqual(risk["cryptographic_verifications"], [])
+        self.assertEqual(risk["scoring_metadata"]["mitigation_discount"], 0)
+
+    def test_uncertain_ai_scores_zero_and_uncorroborated_phish_capped_below_max(self):
+        risk_uncertain = calculate_email_risk(
+            ai_result={
+                "model_metadata": {"model_status": "loaded"},
+                "classification": {
+                    "semantic_verdict": "uncertain",
+                    "output_policy": "UNCERTAIN",
+                    "confidence": 0.9989,
+                    "interpretation_status": "verified_label_mapping",
+                },
+            }
+        )
+        self.assertEqual(risk_uncertain["pillar_scores"]["ai_content_analysis"]["score"], 0)
+        self.assertEqual(risk_uncertain["risk_score"], 0)
+
+        risk_uncorr = calculate_email_risk(
+            ai_result={
+                "model_metadata": {"model_status": "loaded"},
+                "classification": {
+                    "semantic_verdict": "phishing",
+                    "output_policy": "PHISHING INDICATORS DETECTED",
+                    "confidence": 0.99,
+                    "interpretation_status": "verified_label_mapping",
+                    "intent_corroboration": "model_only_uncorroborated_by_text_cues",
+                },
+                "intent_analysis": {"intent_corroborated": False},
+            }
+        )
+        self.assertLessEqual(risk_uncorr["pillar_scores"]["ai_content_analysis"]["score"], 15)
+        self.assertEqual(risk_uncorr["scoring_metadata"]["synergy_bonus"], 0)
+
+    def test_positive_floor_clamp_adjustment_on_mitigated_low_evidence(self):
+        """Non-empty 5-pt HTTP signal mitigated by 10-pt DKIM pass produces clamp_adjustment=+5 and final_score=0."""
+        risk = calculate_email_risk(
+            auth_result={"spf": {"independent_result": "not_checked"}, "dkim": {"overall_result": "pass"}, "dmarc": {"result": "not_checked"}},
+            url_result={
+                "total_urls_analyzed": 1,
+                "max_risk_score": 5,
+                "results": [{"indicators": [{"id": "INSECURE_HTTP_SCHEME", "severity": "low", "score_contribution": 5}]}],
+            },
+        )
+        self.assertEqual(risk["risk_score"], 0)
+        meta = risk["scoring_metadata"]
+        self.assertEqual(meta["capped_pillar_scores_sum"], 5)
+        self.assertEqual(meta["mitigation_discount"], 10)
+        self.assertEqual(meta["clamp_adjustment"], 5)
+        self.assertIn("clamp_adjustment (5)", meta["mathematical_reconciliation"])
 
 
 if __name__ == "__main__":

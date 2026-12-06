@@ -54,6 +54,11 @@ import os
 import re
 from typing import Any, Optional
 
+try:
+    from src.url_analyzer import BRAND_OWNED_DOMAINS, _extract_domain_parts
+except ImportError:
+    from url_analyzer import BRAND_OWNED_DOMAINS, _extract_domain_parts
+
 SCORING_VERSION: str = "1.0.0"
 SCORER_VERSION: str = SCORING_VERSION
 
@@ -118,6 +123,7 @@ KNOWN_BRANDS: tuple[str, ...] = (
     "apple", "icloud", "amazon", "netflix", "facebook", "instagram",
     "whatsapp", "chase", "bank of america", "wells fargo", "citibank",
     "dhl", "fedex", "usps", "adobe", "dropbox", "docusign", "sbi", "hdfc",
+    "icici",
 )
 
 # ---------------------------------------------------------------------------
@@ -356,11 +362,18 @@ def _check_display_name_spoofing(from_header: str | None) -> tuple[bool, str | N
         return False, None, None
 
     addr_domain = email_addr.rsplit("@", 1)[1].strip().lower()
+    _, _, _, addr_org = _extract_domain_parts(addr_domain)
 
     for brand in KNOWN_BRANDS:
         brand_token = brand.replace(" ", "")
-        if brand in display_name or brand_token in display_name:
-            if brand_token not in addr_domain and brand.replace(" ", "") not in addr_domain:
+        # Require word boundary match in display name (e.g. avoid matching 'chase' inside 'purchasing')
+        if re.search(rf"\b{re.escape(brand)}\b", display_name) or (
+            brand_token != brand and re.search(rf"\b{re.escape(brand_token)}\b", display_name)
+        ):
+            owned = BRAND_OWNED_DOMAINS.get(brand_token, frozenset())
+            if (addr_org and addr_org in owned) or addr_domain in owned:
+                continue
+            if brand_token not in addr_domain:
                 return True, brand, addr_domain
 
     return False, None, None
@@ -383,6 +396,19 @@ def _attribute_pillar_budget(
     """
     if not evidence_items:
         return 0, 0, []
+
+    for e in evidence_items:
+        if "confidence_category" not in e:
+            ev_type = str(e.get("evidence_type") or "")
+            sev = str(e.get("severity") or "low").lower()
+            if ev_type == "ai_prediction":
+                e["confidence_category"] = "uncalibrated_ai_prediction"
+            elif sev in ("high", "critical"):
+                e["confidence_category"] = "high_confidence_heuristic"
+            elif sev == "medium":
+                e["confidence_category"] = "moderate_heuristic"
+            else:
+                e["confidence_category"] = "low_heuristic"
 
     uncapped_total = sum(e.get("dampened_points", 0) for e in evidence_items)
     if uncapped_total == 0:
@@ -571,11 +597,43 @@ def _evaluate_identity_and_auth(
                 "contribution": 20,
                 "explanation": "DKIM signature verification failed, indicating content tampering or key mismatch.",
             })
+        elif dkim_overall == "softfail":
+            evidence.append({
+                "id": "AUTH_DKIM_SOFTFAIL",
+                "indicator": "dkim_softfail",
+                "title": "DKIM Signature Softfail",
+                "source_module": "auth_verifier",
+                "pillar": "identity_auth",
+                "evidence_type": "observed_fact",
+                "confidence_category": "moderate_heuristic",
+                "severity": "low",
+                "occurrence_count": 1,
+                "base_points": 5,
+                "raw_points": 5,
+                "dampened_points": 5,
+                "pillar_cap_reduction": 0,
+                "effective_contribution": 5,
+                "score_contribution": 5,
+                "contribution": 5,
+                "explanation": "DKIM reported softfail (weak anomaly; not treated as confirmed cryptographic forgery).",
+            })
         elif dkim_overall == "not_checked":
             missing_evidence.append({
                 "field": "dkim",
                 "status": "not_checked",
                 "reason": "DKIM cryptographic verification was not checked (status: not_checked).",
+            })
+        elif dkim_overall in ("error", "temperror", "permerror"):
+            missing_evidence.append({
+                "field": "dkim",
+                "status": "error" if dkim_overall == "error" else str(dkim_overall),
+                "reason": f"DKIM verification encountered lookup/record error (status: {dkim_overall}); treated neutrally without penalty.",
+            })
+        elif dkim_overall == "not_applicable":
+            missing_evidence.append({
+                "field": "dkim",
+                "status": "not_applicable",
+                "reason": "DKIM check marked not_applicable for this artifact (status: not_applicable).",
             })
         elif dkim_overall == "unavailable":
             missing_evidence.append({
@@ -607,6 +665,7 @@ def _evaluate_identity_and_auth(
                 "source_module": "auth_verifier",
                 "pillar": "identity_auth",
                 "evidence_type": "observed_fact",
+                "confidence_category": "cryptographic_fact",
                 "severity": "high" if policy_str in ("reject", "quarantine") else "medium",
                 "occurrence_count": 1,
                 "base_points": pts,
@@ -635,6 +694,18 @@ def _evaluate_identity_and_auth(
                 "status": "not_checked",
                 "reason": "DMARC policy evaluation was not checked (status: not_checked).",
             })
+        elif dmarc_res in ("error", "temperror", "permerror"):
+            missing_evidence.append({
+                "field": "dmarc",
+                "status": "error" if dmarc_res == "error" else str(dmarc_res),
+                "reason": f"DMARC verification encountered lookup/policy error (status: {dmarc_res}); treated neutrally without penalty.",
+            })
+        elif dmarc_res == "not_applicable":
+            missing_evidence.append({
+                "field": "dmarc",
+                "status": "not_applicable",
+                "reason": "DMARC check marked not_applicable for this artifact (status: not_applicable).",
+            })
         elif dmarc_res == "unavailable":
             missing_evidence.append({
                 "field": "dmarc",
@@ -648,14 +719,66 @@ def _evaluate_identity_and_auth(
                 "reason": "DMARC policy alignment result was indeterminate (neither pass nor fail).",
             })
 
-        # C. SPF - Strictly enforce honest absence while preserving status distinctions
+        # C. SPF - Strictly enforce honest absence while preserving all 7 canonical statuses
         spf_info = auth_data.get("spf", {})
         spf_ind = spf_info.get("independent_result") or spf_info.get("status")
-        if spf_ind == "not_checked":
+        if spf_ind == "softfail":
+            evidence.append({
+                "id": "AUTH_SPF_SOFTFAIL",
+                "indicator": "spf_softfail",
+                "title": "Independent SPF Softfail",
+                "source_module": "auth_verifier",
+                "pillar": "identity_auth",
+                "evidence_type": "observed_fact",
+                "confidence_category": "moderate_heuristic",
+                "severity": "low",
+                "occurrence_count": 1,
+                "base_points": 5,
+                "raw_points": 5,
+                "dampened_points": 5,
+                "pillar_cap_reduction": 0,
+                "effective_contribution": 5,
+                "score_contribution": 5,
+                "contribution": 5,
+                "explanation": "Independent SPF returned softfail (~all); treated as low advisory signal rather than hard spoof confirmation.",
+            })
+        elif spf_ind == "fail":
+            evidence.append({
+                "id": "AUTH_SPF_FAIL",
+                "indicator": "spf_fail",
+                "title": "Independent SPF Failure",
+                "source_module": "auth_verifier",
+                "pillar": "identity_auth",
+                "evidence_type": "observed_fact",
+                "confidence_category": "cryptographic_fact",
+                "severity": "high",
+                "occurrence_count": 1,
+                "base_points": 15,
+                "raw_points": 15,
+                "dampened_points": 15,
+                "pillar_cap_reduction": 0,
+                "effective_contribution": 15,
+                "score_contribution": 15,
+                "contribution": 15,
+                "explanation": "Independent SPF check returned fail against verified connecting IP.",
+            })
+        elif spf_ind == "not_checked":
             missing_evidence.append({
                 "field": "spf",
                 "status": "not_checked",
                 "reason": "SPF delivery-time connecting IP was not checked from static file (status: not_checked).",
+            })
+        elif spf_ind in ("error", "temperror", "permerror"):
+            missing_evidence.append({
+                "field": "spf",
+                "status": "error" if spf_ind == "error" else str(spf_ind),
+                "reason": f"SPF verification encountered lookup/record error (status: {spf_ind}); treated neutrally without penalty.",
+            })
+        elif spf_ind == "not_applicable":
+            missing_evidence.append({
+                "field": "spf",
+                "status": "not_applicable",
+                "reason": "SPF check marked not_applicable for this artifact (status: not_applicable).",
             })
         elif spf_ind == "unavailable":
             missing_evidence.append({
@@ -751,8 +874,13 @@ def _evaluate_url_threats(
             if not explanation:
                 explanation = "Executable or dangerous URI scheme detected in email link."
         elif any(term in ind_id for term in ("BRAND_SPOOFING", "BRAND_NAME_MISMATCH", "BRAND_IN_SUBDOMAIN")):
-            base_score = 22
-            severity = "high"
+            sample_sev = str(sample.get("severity") or "high").lower()
+            if sample_sev == "medium":
+                base_score = 16
+                severity = "medium"
+            else:
+                base_score = 22
+                severity = "high"
             if not explanation:
                 explanation = "Deceptive brand spoofing detected in domain or subdomain structure."
         elif any(term in ind_id for term in ("EMBEDDED_CREDENTIALS", "EMBEDDED_USER", "CREDENTIAL")):
@@ -795,7 +923,10 @@ def _evaluate_url_threats(
                 if not explanation:
                     explanation = "URL uses bare public IP address instead of registered domain."
         elif any(term in ind_id for term in ("SHORTENER", "HIGH_RISK_TLD", "TLD", "INSECURE_HTTP")):
-            base_score = 5
+            if "INSECURE_HTTP" in ind_id and all(int(it.get("score_contribution", 5)) <= 2 for it in items if isinstance(it, dict)):
+                base_score = 2
+            else:
+                base_score = 5
             severity = "low"
             if not explanation:
                 explanation = "Informational heuristic risk indicator (shortener, high-abuse TLD, or unencrypted HTTP)."
@@ -836,6 +967,7 @@ def _evaluate_url_threats(
             "source_module": "url_analyzer",
             "pillar": "url_threats",
             "evidence_type": "heuristic_indicator",
+            "confidence_category": "high_confidence_heuristic" if severity in ("high", "critical") else ("moderate_heuristic" if severity == "medium" else "low_heuristic"),
             "severity": severity,
             "occurrence_count": count,
             "base_points": base_score,
@@ -915,6 +1047,8 @@ def _evaluate_ai_content(
         return 0, 0, evidence, positive_signals, missing_evidence, "error"
 
     verdict = cls_info.get("semantic_verdict") or ai_data.get("verdict")
+    output_policy = str(cls_info.get("output_policy") or ai_data.get("output_policy") or "").strip().upper()
+    interp_status = str(cls_info.get("interpretation_status") or "").strip().lower()
     if not isinstance(verdict, str):
         return 0, 0, evidence, positive_signals, missing_evidence, "unknown"
 
@@ -927,9 +1061,40 @@ def _evaluate_ai_content(
 
     status = "evaluated"
 
-    if verdict_lower == "phishing":
-        score_contrib = round(confidence * PILLAR_WEIGHT_AI)
-        severity = "high" if confidence >= 0.85 else "medium"
+    if (
+        output_policy in ("MODEL UNAVAILABLE", "UNSUPPORTED MODEL LABELS")
+        or interp_status == "unverified_label_mapping"
+        or verdict_lower == "unknown"
+    ):
+        missing_evidence.append({
+            "field": "ai_phishing_classifier",
+            "status": "unsupported_labels" if interp_status == "unverified_label_mapping" else "unknown",
+            "reason": "AI model labels lacked verified semantics or were unsupported; AI output treated neutrally (0 points).",
+        })
+        return 0, 0, evidence, positive_signals, missing_evidence, "unknown"
+
+    if output_policy == "UNCERTAIN" or verdict_lower == "uncertain":
+        missing_evidence.append({
+            "field": "ai_phishing_classifier",
+            "status": "uncertain",
+            "reason": (
+                "AI classifier output was marked UNCERTAIN (e.g., routine financial/institutional language "
+                "without phishing-intent solicitation cues or low confidence); awarded 0 threat points."
+            ),
+        })
+        return 0, 0, evidence, positive_signals, missing_evidence, "uncertain"
+
+    if output_policy == "PHISHING INDICATORS DETECTED" or verdict_lower == "phishing":
+        intent_info = ai_data.get("intent_analysis") if isinstance(ai_data.get("intent_analysis"), dict) else None
+        if intent_info is not None and not intent_info.get("intent_corroborated"):
+            # Uncorroborated single neural prediction cannot automatically claim maximum AI pillar weight (25)
+            score_contrib = min(15, round(confidence * 15))
+            severity = "medium"
+            expl_suffix = " Score bounded below pillar maximum (<=15/25) because concrete credential/OTP/coercion cues were absent."
+        else:
+            score_contrib = round(confidence * PILLAR_WEIGHT_AI)
+            severity = "high" if confidence >= 0.85 else "medium"
+            expl_suffix = ""
 
         evidence.append({
             "id": "AI_PHISHING_INTENT_DETECTED",
@@ -938,6 +1103,7 @@ def _evaluate_ai_content(
             "source_module": "ai_text_analyzer",
             "pillar": "ai_content",
             "evidence_type": "ai_prediction",
+            "confidence_category": "uncalibrated_ai_prediction",
             "severity": severity,
             "occurrence_count": 1,
             "base_points": PILLAR_WEIGHT_AI,
@@ -951,9 +1117,10 @@ def _evaluate_ai_content(
                 f"Pretrained transformer model classified email text as phishing with {confidence:.1%} confidence. "
                 "Confidence represents the model's internal token classification distribution, "
                 "NOT a calibrated real-world probability that the email is malicious."
+                + expl_suffix
             ),
         })
-    elif verdict_lower in ("legitimate", "benign", "clean"):
+    elif output_policy == "NO STRONG PHISHING INDICATORS DETECTED" or verdict_lower in ("legitimate", "benign", "clean"):
         if confidence >= 0.80:
             positive_signals.append({
                 "id": "AI_LEGITIMATE_CONTENT_PREDICTION",
@@ -1630,6 +1797,7 @@ def calculate_email_risk(
                     "pillar_cap_reduction": 0,
                     "capped_pillar_scores_sum": 0,
                     "synergy_bonus": 0,
+                    "synergy_qualifying_pillars": [],
                     "mitigation_discount": 0,
                     "mitigation_revoked_by_critical_payload": False,
                     "single_signal_safeguard_applied": False,
@@ -1647,17 +1815,40 @@ def calculate_email_risk(
             }
 
     # 5. Cross-Pillar Synergies and Mitigation Adjustments
-    # A. Multi-Vector Synergy Bonus:
-    # Triggered when multiple independent pillars independently flag significant threats:
-    # (Auth >= 15, URLs >= 15, AI >= 15, Routing >= 10, Attachments >= 15)
-    active_threat_pillars = (
-        (1 if p1_score >= 15 else 0)
-        + (1 if p2_score >= 15 else 0)
-        + (1 if p3_score >= 15 else 0)
-        + (1 if p4_score >= 10 else 0)
-        + (1 if p5_score >= 15 else 0)
+    # A. Multi-Vector Synergy Bonus (Section 6.3):
+    # Requires >= 2 meaningfully independent, strong TECHNICAL vectors:
+    # - Identity & Auth >= 15 backed by high/critical threat evidence
+    # - URL Threats >= 20 backed by high/critical actionable threat evidence
+    # - Routing Anomalies >= 10 backed by medium/high/critical transport anomaly
+    # - Attachment Threats >= 20 backed by high/critical attachment metadata evidence
+    # Uncalibrated AI predictions (Pillar 3) NEVER count as independent synergy confirmation.
+    p1_strong = p1_score >= 15 and any(
+        e.get("pillar") == "identity_auth" and e.get("severity") in ("high", "critical")
+        for e in p1_ev
     )
-    synergy_bonus = 10 if active_threat_pillars >= 2 else 0
+    p2_strong = p2_score >= 20 and any(
+        e.get("pillar") == "url_threats" and e.get("severity") in ("high", "critical")
+        for e in p2_ev
+    )
+    p4_strong = p4_score >= 10 and any(
+        e.get("pillar") == "routing_transport" and e.get("severity") in ("medium", "high", "critical")
+        for e in p4_ev
+    )
+    p5_strong = p5_score >= 20 and any(
+        e.get("pillar") == "attachment_threats" and e.get("severity") in ("high", "critical")
+        for e in p5_ev
+    )
+    synergy_qualifying_pillars: list[str] = []
+    if p1_strong:
+        synergy_qualifying_pillars.append("identity_authentication")
+    if p2_strong:
+        synergy_qualifying_pillars.append("url_threats")
+    if p4_strong:
+        synergy_qualifying_pillars.append("routing_transport")
+    if p5_strong:
+        synergy_qualifying_pillars.append("attachment_threats")
+
+    synergy_bonus = 10 if len(synergy_qualifying_pillars) >= 2 else 0
     if synergy_bonus > 0:
         all_evidence.append({
             "id": "CROSS_VECTOR_SYNERGY_BONUS",
@@ -1666,6 +1857,7 @@ def calculate_email_risk(
             "source_module": "risk_scorer",
             "pillar": "composite",
             "evidence_type": "cross_vector_synergy",
+            "confidence_category": "multi_vector_technical_corroboration",
             "severity": "high",
             "occurrence_count": 1,
             "base_points": synergy_bonus,
@@ -1675,7 +1867,11 @@ def calculate_email_risk(
             "effective_contribution": synergy_bonus,
             "score_contribution": synergy_bonus,
             "contribution": synergy_bonus,
-            "explanation": "Multiple independent detection vectors independently confirmed significant threats.",
+            "explanation": (
+                "Multiple independent technical detection pillars independently confirmed significant threats: "
+                + ", ".join(synergy_qualifying_pillars)
+                + " (uncalibrated AI outputs excluded from independent synergy count)."
+            ),
         })
 
     # B. Mitigating Positive Signals & Scoped Revocation Policy
@@ -1880,6 +2076,7 @@ def calculate_email_risk(
             "pillar_cap_reduction": total_pillar_cap_reduction,
             "capped_pillar_scores_sum": total_capped_pillars,
             "synergy_bonus": synergy_bonus,
+            "synergy_qualifying_pillars": synergy_qualifying_pillars,
             "mitigation_discount": total_mitigation,
             "mitigation_revoked_by_critical_payload": mitigation_revoked,
             "single_signal_safeguard_applied": safeguard_applied,

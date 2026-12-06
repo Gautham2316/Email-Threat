@@ -127,6 +127,109 @@ DANGEROUS_SCHEMES: frozenset[str] = frozenset({
     "javascript", "data", "file", "vbscript", "about", "blob"
 })
 
+# ---------------------------------------------------------------------------
+# Regulated institutional suffixes that may not be split in bundled PSL snapshots
+# (Excludes open commercial suffixes such as co.in, net.in, org.in, com.au.)
+# ---------------------------------------------------------------------------
+INSTITUTIONAL_REGISTRABLE_SUFFIXES: frozenset[str] = frozenset({
+    "bank.in", "fin.in", "gov.in", "nic.in", "ac.in", "edu.in", "res.in",
+    "mil.in",
+    "bank.uk", "gov.uk", "ac.uk", "nhs.uk", "police.uk", "mod.uk",
+    "gov.au", "edu.au", "gov.sg", "edu.sg",
+})
+
+# ---------------------------------------------------------------------------
+# Evidence-based first-party brand ownership & authorized corporate domains
+# (Excludes multi-tenant cloud/CDN storage domains where third parties host content.
+# Matching an ownership family does NOT verify cryptographic authenticity.)
+# ---------------------------------------------------------------------------
+BRAND_OWNED_DOMAINS: dict[str, frozenset[str]] = {
+    "paypal": frozenset({"paypal.com", "paypal.co.uk", "paypalobjects.com"}),
+    "microsoft": frozenset({"microsoft.com", "office.com", "office365.com", "live.com", "outlook.com", "microsoftonline.com"}),
+    "office365": frozenset({"office.com", "office365.com", "microsoft.com", "microsoftonline.com"}),
+    "outlook": frozenset({"live.com", "outlook.com", "office.com", "microsoft.com"}),
+    "google": frozenset({"google.com", "google.co.in", "google.co.uk", "youtube.com", "withgoogle.com"}),
+    "gmail": frozenset({"google.com", "gmail.com"}),
+    "apple": frozenset({"apple.com", "icloud.com"}),
+    "icloud": frozenset({"apple.com", "icloud.com"}),
+    "amazon": frozenset({"amazon.com", "amazon.in", "amazon.co.uk"}),
+    "netflix": frozenset({"netflix.com"}),
+    "facebook": frozenset({"facebook.com", "fb.com"}),
+    "instagram": frozenset({"instagram.com"}),
+    "whatsapp": frozenset({"whatsapp.com", "whatsapp.net"}),
+    "chase": frozenset({"chase.com", "jpmorganchase.com", "jpmorgan.com"}),
+    "bankofamerica": frozenset({"bankofamerica.com", "bofa.com", "bac-assets.com"}),
+    "wellsfargo": frozenset({"wellsfargo.com", "wf.com"}),
+    "citibank": frozenset({"citi.com", "citibank.com", "citigroup.com"}),
+    "dhl": frozenset({"dhl.com", "dhl.de"}),
+    "fedex": frozenset({"fedex.com"}),
+    "usps": frozenset({"usps.com"}),
+    "adobe": frozenset({"adobe.com", "adobedc.net"}),
+    "dropbox": frozenset({"dropbox.com", "dropboxstatic.com"}),
+    "docusign": frozenset({"docusign.com", "docusign.net"}),
+    "sbi": frozenset({"onlinesbi.sbi", "sbi.co.in", "sbi.bank.in", "sbicard.com", "statebankofindia.com"}),
+    "hdfc": frozenset({"hdfcbank.com", "hdfc.bank.in", "hdfc.com", "hdfcsec.com"}),
+    "icici": frozenset({"icicibank.com", "icicibank.co.in", "icici.bank.in", "icicidirect.com", "icicicareers.com", "iciciprulife.com"}),
+}
+
+# Legitimate passive/CDN/font/static third-party resource infrastructure
+# (Exempts brand checks ONLY in genuinely passive_resource contexts; never clears payload/credential threats.)
+LEGITIMATE_INFRASTRUCTURE_HOSTS: frozenset[str] = frozenset({
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "ajax.googleapis.com",
+    "maps.googleapis.com",
+    "cdnjs.cloudflare.com",
+    "cdn.jsdelivr.net",
+    "unpkg.com",
+    "use.typekit.net",
+    "cdn-apple.com",
+    "mzstatic.com",
+})
+
+# Multi-tenant cloud/CDN/storage hosting platforms where arbitrary external customers host pages/links.
+# Passive assets remain benign, but clickable navigation_link URLs remain subject to full brand/phishing scrutiny.
+MULTI_TENANT_CLOUD_DOMAINS: frozenset[str] = frozenset({
+    "cloudfront.net",
+    "amazonaws.com",
+    "googleapis.com",
+    "googleusercontent.com",
+    "azure.com",
+    "windows.net",
+    "fastly.net",
+    "akamaihd.net",
+    "akamaized.net",
+    "dropboxusercontent.com",
+})
+
+LEGITIMATE_INFRASTRUCTURE_ORG_DOMAINS: frozenset[str] = frozenset({
+    "gstatic.com",
+    "ggpht.com",
+    "ytimg.com",
+    "typekit.net",
+    "fbcdn.net",
+    "cdninstagram.com",
+    "cdn-apple.com",
+    "mzstatic.com",
+    "media-amazon.com",
+    "ssl-images-amazon.com",
+    "nflximg.net",
+    "nflxext.com",
+    "msecnd.net",
+})
+
+PASSIVE_RESOURCE_EXTENSIONS: frozenset[str] = frozenset({
+    ".css", ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".bmp",
+})
+
+_BRAND_IMPERSONATION_COMPOUND_SUFFIXES: tuple[str, ...] = (
+    "login", "logon", "signin", "verify", "verification", "secure",
+    "security", "account", "accounts", "update", "support", "bank",
+    "banking", "portal", "pay", "payment", "auth", "mail", "online",
+    "direct", "service", "services", "restore", "alert", "helpdesk",
+)
+
 
 # ===========================================================================
 # SECTION B — HELPER FUNCTIONS (DEFANGING, IP PARSING, DOMAIN DECOMPOSITION)
@@ -255,15 +358,34 @@ def _extract_domain_parts(
     hostname: str | None,
 ) -> tuple[str, str, str, str]:
     """
-    Extract (subdomain, domain, suffix, org_domain) using PSL-aware rules.
+    Extract (subdomain, domain, suffix, org_domain) using PSL-aware rules
+    and regulated institutional second-level suffixes (e.g., bank.in, gov.in).
     """
     if not hostname:
         return "", "", "", ""
 
-    h = hostname.lower().strip()
+    h = hostname.lower().strip().rstrip(".")
     ext = _TLD_EXTRACT(h)
-    org_domain = f"{ext.domain}.{ext.suffix}" if (ext.domain and ext.suffix) else h
-    return ext.subdomain, ext.domain, ext.suffix, org_domain
+    sub = ext.subdomain
+    dom = ext.domain
+    suf = ext.suffix
+
+    # Handle institutional two-level registries not yet listed as public suffixes in snapshot
+    if dom and suf and f"{dom}.{suf}" in INSTITUTIONAL_REGISTRABLE_SUFFIXES and sub:
+        sub_labels = [lbl for lbl in sub.split(".") if lbl]
+        if sub_labels:
+            suf = f"{dom}.{suf}"
+            dom = sub_labels[-1]
+            sub = ".".join(sub_labels[:-1])
+    elif dom in ("example", "test", "invalid") and not suf and sub:
+        sub_labels = [lbl for lbl in sub.split(".") if lbl]
+        if sub_labels:
+            suf = dom
+            dom = sub_labels[-1]
+            sub = ".".join(sub_labels[:-1])
+
+    org_domain = f"{dom}.{suf}" if (dom and suf) else h
+    return sub, dom, suf, org_domain
 
 
 def _normalize_leetspeak(s: str) -> str:
@@ -272,6 +394,192 @@ def _normalize_leetspeak(s: str) -> str:
     """
     table = str.maketrans({"1": "l", "0": "o", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a"})
     return s.translate(table)
+
+
+def _match_brand_token(label: str, brand: str) -> tuple[bool, bool]:
+    """
+    Match a targeted brand against DNS/hyphen label tokens rather than raw substrings.
+    Returns (matched, is_leetspeak_spoof).
+    Prevents false positives like 'chase' in 'purchase' or 'google' in 'googleapis'.
+    """
+    if not label or not brand:
+        return False, False
+    tokens = [t for t in re.split(r"[.\-_]+", label.lower()) if t]
+    suffix_alt = "|".join(_BRAND_IMPERSONATION_COMPOUND_SUFFIXES)
+    prefix_re = re.compile(rf"^(?:my|the|go|e|i)?{re.escape(brand)}(?:{suffix_alt}|$)")
+    suffix_re = re.compile(rf"^(?:{suffix_alt}){re.escape(brand)}$")
+
+    for tok in tokens:
+        if tok == brand:
+            return True, False
+        leet = _normalize_leetspeak(tok)
+        if leet == brand and leet != tok:
+            return True, True
+        if len(brand) >= 4:
+            if prefix_re.match(tok) or suffix_re.match(tok):
+                return True, False
+            if leet != tok and (prefix_re.match(leet) or suffix_re.match(leet)):
+                return True, True
+    return False, False
+
+
+def _domain_matches_brand_family(org_domain: str, domain_name: str, brand: str) -> bool:
+    """Return True only when org_domain belongs to the brand's documented ownership family."""
+    if not org_domain:
+        return False
+    owned = BRAND_OWNED_DOMAINS.get(brand)
+    if owned and org_domain in owned:
+        return True
+    canonical = TARGETED_BRANDS.get(brand)
+    if canonical and org_domain == canonical:
+        return True
+    return False
+
+
+_HOSTNAME_SUSPICIOUS_TOKENS: frozenset[str] = frozenset({
+    "login", "logon", "signin", "sign-in", "log-in", "verify", "verification",
+    "authenticate", "auth", "password", "passwd", "passcode", "otp", "credential",
+    "credentials", "cvv", "kyc", "reactivate", "unlock", "restore",
+})
+
+
+def _has_suspicious_hostname_cues(
+    hostname: str | None,
+    subdomain: str,
+    domain_name: str,
+    tld_suffix: str,
+    org_domain: str,
+) -> bool:
+    """
+    Detect whether a hostname itself contains unowned brand tokens or credential/auth cues.
+    Used so a static asset path (e.g., .css/.png) never neutralizes a suspicious hostname.
+    """
+    if not hostname:
+        return False
+    h_low = hostname.lower().rstrip(".")
+    tokens = [t for t in re.split(r"[^a-z0-9]+", h_low) if t]
+    if any(t in _HOSTNAME_SUSPICIOUS_TOKENS for t in tokens):
+        return True
+    if any(kw in h_low for kw in ("sign-in", "log-in")):
+        return True
+
+    if h_low in LEGITIMATE_INFRASTRUCTURE_HOSTS:
+        return False
+
+    for brand in TARGETED_BRANDS:
+        if _domain_matches_brand_family(org_domain, domain_name, brand):
+            continue
+        if tld_suffix in INSTITUTIONAL_REGISTRABLE_SUFFIXES and domain_name == brand:
+            continue
+        if subdomain:
+            matched_sub, _ = _match_brand_token(subdomain, brand)
+            if matched_sub:
+                return True
+        if domain_name:
+            matched_dom, _ = _match_brand_token(domain_name, brand)
+            if matched_dom:
+                return True
+    return False
+
+
+def _classify_domain_relationship(
+    hostname: str | None,
+    subdomain: str,
+    domain_name: str,
+    tld_suffix: str,
+    org_domain: str,
+    sender_org_domain: str = "",
+    resource_context: str = "navigation_link",
+    has_suspicious_host: bool = False,
+) -> tuple[str, str | None, str]:
+    """
+    Classify the URL domain relationship and optional sender-domain alignment.
+    Alignment with sender is descriptive only and NEVER treated as cryptographic authentication.
+    Distinguishes dedicated static resource CDNs from multi-tenant cloud navigation targets.
+    Returns (relationship, brand_domain_matched, sender_alignment).
+    """
+    if not hostname or not org_domain:
+        return "unknown_relationship", None, "not_applicable"
+
+    sender_alignment = "not_provided"
+    if sender_org_domain:
+        sender_alignment = "aligned_with_sender" if org_domain == sender_org_domain else "different_from_sender"
+
+    h_low = hostname.lower().rstrip(".")
+    if h_low in LEGITIMATE_INFRASTRUCTURE_HOSTS:
+        if resource_context == "passive_resource" and not has_suspicious_host:
+            return "legitimate_third_party_infrastructure", org_domain, sender_alignment
+        return "third_party_infrastructure_navigation", org_domain, sender_alignment
+
+    if org_domain in MULTI_TENANT_CLOUD_DOMAINS:
+        if resource_context == "passive_resource" and not has_suspicious_host:
+            return "legitimate_third_party_infrastructure", org_domain, sender_alignment
+        return "multi_tenant_cloud_hosting", org_domain, sender_alignment
+
+    if org_domain in LEGITIMATE_INFRASTRUCTURE_ORG_DOMAINS and resource_context == "passive_resource" and not has_suspicious_host:
+        return "legitimate_third_party_infrastructure", org_domain, sender_alignment
+
+    for brand, owned in BRAND_OWNED_DOMAINS.items():
+        if org_domain in owned:
+            return "known_brand_domain", org_domain, sender_alignment
+
+    if tld_suffix in INSTITUTIONAL_REGISTRABLE_SUFFIXES:
+        return "institutional_registry_domain", org_domain, sender_alignment
+
+    return "neutral_external_domain", None, sender_alignment
+
+
+def _classify_resource_context(
+    hostname: str | None,
+    org_domain: str,
+    raw_path: str,
+    raw_query: str,
+    source_metadata: dict[str, Any] | None = None,
+    has_credentials: bool = False,
+    has_suspicious_host: bool = False,
+) -> str:
+    """
+    Distinguish passive third-party assets (fonts, CSS, images) from clickable navigation links
+    and direct payload downloads. Never classifies URLs with embedded credentials or suspicious
+    hostname cues as passive resources solely due to a static file extension.
+    """
+    path_low = (raw_path or "").lower()
+    query_low = (raw_query or "").lower()
+    h_low = (hostname or "").lower().rstrip(".")
+
+    for ext in SUSPICIOUS_PAYLOAD_EXTENSIONS:
+        if path_low.endswith(ext) or f"{ext}?" in f"{path_low}?{query_low}":
+            return "payload_download"
+
+    if has_credentials or has_suspicious_host:
+        return "navigation_link"
+
+    if any(path_low.endswith(ext) for ext in PASSIVE_RESOURCE_EXTENSIONS) and not any(
+        kw in f"{path_low}?{query_low}" for kw in ("login", "signin", "verify", "auth", "password", "otp")
+    ):
+        return "passive_resource"
+
+    if h_low in LEGITIMATE_INFRASTRUCTURE_HOSTS:
+        # Font CSS/asset fetches unless pointing at suspicious login/verify/download routes
+        if not any(kw in path_low for kw in ("login", "signin", "verify", "auth", "password")):
+            return "passive_resource"
+
+    if source_metadata and isinstance(source_metadata, dict):
+        found_in = source_metadata.get("found_in")
+        tag_ctx = str(source_metadata.get("resource_context") or source_metadata.get("tag") or "").lower()
+        if tag_ctx in ("img", "style", "font", "css", "link_stylesheet", "passive_resource"):
+            return "passive_resource"
+        if tag_ctx in ("pixel", "tracking", "analytics"):
+            return "tracking_or_analytics"
+        if isinstance(found_in, str) and found_in.lower() in ("css", "img", "font", "stylesheet"):
+            return "passive_resource"
+
+    if any(tok in path_low for tok in ("/pixel", "/beacon", "/open.", "/track/", "/assets/", "/static/")) and not any(
+        kw in path_low for kw in ("login", "verify", "signin", "account", "password")
+    ):
+        return "tracking_or_analytics" if ("pixel" in path_low or "beacon" in path_low or "track" in path_low) else "passive_resource"
+
+    return "navigation_link"
 
 
 
@@ -296,6 +604,7 @@ def _sanitize_normalized_url(scheme: str, netloc: str, path: str, query: str, fr
 def _analyze_single_url(
     raw_url: Any,
     source_metadata: dict[str, Any] | None = None,
+    analysis_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Perform deep static feature extraction and heuristic threat analysis
@@ -456,19 +765,58 @@ def _analyze_single_url(
             "evidence": f"{raw_scheme}:...",
         })
 
+    # Check embedded credentials early (username/password in URL authority)
+    has_credentials = bool(parsed.username or parsed.password or ("@" in raw_netloc))
+
+    # Precompute domain structure & resource context for context-aware checks
+    subdomain, domain_name, tld_suffix, org_domain = _extract_domain_parts(hostname)
+    sender_org = ""
+    if isinstance(analysis_context, dict) and analysis_context.get("sender_domain"):
+        _, _, _, sender_org = _extract_domain_parts(str(analysis_context["sender_domain"]))
+    has_suspicious_host = _has_suspicious_hostname_cues(
+        hostname=hostname,
+        subdomain=subdomain,
+        domain_name=domain_name,
+        tld_suffix=tld_suffix,
+        org_domain=org_domain,
+    )
+    resource_context = _classify_resource_context(
+        hostname=hostname,
+        org_domain=org_domain,
+        raw_path=raw_path,
+        raw_query=raw_query,
+        source_metadata=source_metadata,
+        has_credentials=has_credentials,
+        has_suspicious_host=has_suspicious_host,
+    )
+    domain_relationship, matched_brand_dom, sender_alignment = _classify_domain_relationship(
+        hostname=hostname,
+        subdomain=subdomain,
+        domain_name=domain_name,
+        tld_suffix=tld_suffix,
+        org_domain=org_domain,
+        sender_org_domain=sender_org,
+        resource_context=resource_context,
+        has_suspicious_host=has_suspicious_host,
+    )
+
     # Insecure plain HTTP scheme
     if raw_scheme == "http":
+        http_pts = 2 if resource_context == "passive_resource" else 5
+        http_note = (
+            "Passive asset URL uses unencrypted HTTP instead of HTTPS. (HTTP alone is not proof of malice)."
+            if resource_context == "passive_resource"
+            else "URL uses unencrypted HTTP instead of HTTPS. (HTTP alone is not proof of malice)."
+        )
         indicators.append({
             "id": "INSECURE_HTTP_SCHEME",
             "title": "Insecure Plaintext HTTP Scheme",
-            "description": "URL uses unencrypted HTTP instead of HTTPS. (HTTP alone is not proof of malice).",
+            "description": http_note,
             "severity": "low",
-            "score_contribution": 5,
+            "score_contribution": http_pts,
             "evidence": "http://",
         })
 
-    # Check embedded credentials (username/password in URL authority)
-    has_credentials = bool(parsed.username or parsed.password or ("@" in raw_netloc))
     if has_credentials:
         indicators.append({
             "id": "EMBEDDED_CREDENTIALS",
@@ -569,8 +917,6 @@ def _analyze_single_url(
         })
 
     # 5. Domain decomposition & Subdomain hierarchy analysis
-    subdomain, domain_name, tld_suffix, org_domain = _extract_domain_parts(hostname)
-
     if hostname:
         # Check known URL shorteners
         is_shortener = (org_domain in SHORTENER_DOMAINS) or (hostname in SHORTENER_DOMAINS)
@@ -586,7 +932,29 @@ def _analyze_single_url(
     else:
         is_shortener = False
 
-    # Subdomain depth analysis
+    # Check if corroborating phishing keywords / credentials / dangerous patterns exist
+    combined_text_for_brand = f"{hostname or ''} {raw_path} {raw_query}".lower()
+    has_brand_corroboration = bool(
+        has_credentials
+        or is_homograph
+        or any(kw in combined_text_for_brand for kw in PHISHING_KEYWORDS)
+    )
+
+    # Exempt brand spoofing checks ONLY for verified first-party brand domains or
+    # genuinely passive static-library CDN fetches without suspicious hostname cues.
+    h_low_check = (hostname or "").lower().rstrip(".")
+    skip_brand_checks = (
+        domain_relationship == "known_brand_domain"
+        or (
+            not has_suspicious_host
+            and not has_credentials
+            and domain_relationship == "legitimate_third_party_infrastructure"
+            and resource_context == "passive_resource"
+            and (h_low_check in LEGITIMATE_INFRASTRUCTURE_HOSTS or org_domain in LEGITIMATE_INFRASTRUCTURE_ORG_DOMAINS)
+        )
+    )
+
+    # Subdomain depth & context-aware brand spoofing analysis
     if subdomain:
         sub_labels = [lbl for lbl in subdomain.split(".") if lbl]
         sub_depth = len(sub_labels)
@@ -600,23 +968,32 @@ def _analyze_single_url(
                 "evidence": f"{subdomain} ({sub_depth} levels)",
             })
 
-        # Deceptive / Misleading subdomains: check for brand name or pseudo-TLD inside subdomain
-        sub_lower = subdomain.lower()
-        sub_norm = _normalize_leetspeak(sub_lower)
-        for brand, legitimate_org in TARGETED_BRANDS.items():
-            if (brand in sub_lower or brand in sub_norm) and org_domain != legitimate_org:
-                indicators.append({
-                    "id": "BRAND_SPOOFING_IN_SUBDOMAIN",
-                    "title": f"Targeted Brand Name in Subdomain ({brand.title()})",
-                    "description": (
-                        f"Subdomain contains brand '{brand}' while organizational domain is '{org_domain}' "
-                        f"(expected legitimate domain: '{legitimate_org}')."
-                    ),
-                    "severity": "high",
-                    "score_contribution": 35,
-                    "evidence": f"Subdomain: {subdomain} | Org domain: {org_domain}",
-                })
-                break
+        if not skip_brand_checks:
+            for brand, legitimate_org in TARGETED_BRANDS.items():
+                if _domain_matches_brand_family(org_domain, domain_name, brand):
+                    continue
+                # If domain itself already legitimately carries the brand entity under an institutional suffix
+                # (e.g. icici.bank.in), do not treat the registered entity label as subdomain spoofing.
+                if tld_suffix in INSTITUTIONAL_REGISTRABLE_SUFFIXES and domain_name == brand:
+                    continue
+                matched, is_leet = _match_brand_token(subdomain, brand)
+                if matched:
+                    is_corroborated_spoof = bool(is_leet or has_brand_corroboration or raw_scheme == "http")
+                    sev = "high" if is_corroborated_spoof else "medium"
+                    pts = 35 if is_corroborated_spoof else 22
+                    domain_relationship = "suspicious_brand_impersonation"
+                    indicators.append({
+                        "id": "BRAND_SPOOFING_IN_SUBDOMAIN",
+                        "title": f"Targeted Brand Name in Subdomain ({brand.title()})",
+                        "description": (
+                            f"Subdomain contains brand token '{brand}' while organizational domain is '{org_domain}' "
+                            f"(outside known brand domains such as '{legitimate_org}')."
+                        ),
+                        "severity": sev,
+                        "score_contribution": pts,
+                        "evidence": f"Subdomain: {subdomain} | Org domain: {org_domain}",
+                    })
+                    break
 
         # Check for fake TLD strings in subdomain (e.g. paypal.com.attacker.com)
         pseudo_tld_match = re.search(r"\b(com|net|org|gov|edu|co)\b", subdomain.lower())
@@ -630,24 +1007,30 @@ def _analyze_single_url(
                 "evidence": subdomain,
             })
 
-    # Brand name mismatch in registered domain (e.g. login-paypal-security.com or paypa1-restore.com)
-    if domain_name:
-        dom_lower = domain_name.lower()
-        dom_norm = _normalize_leetspeak(dom_lower)
+    # Brand name mismatch in registered domain (e.g. login-paypal-security.com or paypal.co.in)
+    if domain_name and not skip_brand_checks:
         for brand, legitimate_org in TARGETED_BRANDS.items():
-            if (brand in dom_lower or brand in dom_norm) and org_domain != legitimate_org:
-                # Make sure we don't duplicate if already flagged in subdomain
+            if _domain_matches_brand_family(org_domain, domain_name, brand):
+                continue
+            if tld_suffix in INSTITUTIONAL_REGISTRABLE_SUFFIXES and domain_name == brand:
+                continue
+            matched, is_leet = _match_brand_token(domain_name, brand)
+            if matched:
                 if not any(i["id"] == "BRAND_SPOOFING_IN_SUBDOMAIN" and brand in i["evidence"].lower() for i in indicators):
+                    is_corroborated_spoof = bool(is_leet or has_brand_corroboration)
+                    sev = "high" if is_corroborated_spoof else "medium"
+                    pts = 30 if is_corroborated_spoof else 20
+                    domain_relationship = "suspicious_brand_impersonation"
                     indicators.append({
                         "id": "BRAND_NAME_MISMATCH",
                         "title": f"Brand Squatting or Keyword Typo ({brand.title()})",
                         "description": (
-                            f"Domain name '{domain_name}' incorporates brand keyword '{brand}' "
+                            f"Domain name '{domain_name}' incorporates brand token '{brand}' "
                             f"on an unrelated organizational domain '{org_domain}'."
                         ),
-                        "severity": "high",
-                        "score_contribution": 30,
-                        "evidence": f"Domain: {domain_name} | Legitimate: {legitimate_org}",
+                        "severity": sev,
+                        "score_contribution": pts,
+                        "evidence": f"Domain: {domain_name} | Expected: {legitimate_org}",
                     })
                     break
 
@@ -689,9 +1072,16 @@ def _analyze_single_url(
             "evidence": original_url,
         })
 
-    # Phishing action keywords count
+    # Phishing action keywords count (use token boundary matching & skip passive font assets)
     combined_text = f"{hostname or ''} {raw_path} {raw_query}".lower()
-    matched_phish_words = [kw for kw in PHISHING_KEYWORDS if kw in combined_text]
+    if resource_context == "passive_resource":
+        matched_phish_words = []
+    else:
+        kw_tokens = set(re.split(r"[^a-z0-9]+", combined_text))
+        matched_phish_words = [
+            kw for kw in PHISHING_KEYWORDS
+            if (kw in kw_tokens) or ("-" in kw and kw in combined_text)
+        ]
     if len(matched_phish_words) >= 2:
         indicators.append({
             "id": "MULTIPLE_PHISHING_KEYWORDS",
@@ -784,6 +1174,18 @@ def _analyze_single_url(
         "is_shortener": is_shortener,
         "is_punycode": is_punycode,
         "has_credentials": has_credentials,
+        "resource_context": resource_context,
+        "domain_info": {
+            "hostname": hostname,
+            "subdomain": subdomain,
+            "domain": domain_name,
+            "suffix": tld_suffix,
+            "registrable_domain": org_domain or None,
+            "org_domain": org_domain or None,
+            "brand_domain": matched_brand_dom,
+            "domain_relationship": domain_relationship,
+            "sender_domain_alignment": sender_alignment,
+        },
         "indicators": indicators,
         "warnings": warnings,
         "heuristic_risk_score": bounded_score,
@@ -831,7 +1233,7 @@ def _build_batch_summary(
     return " ".join(parts)
 
 
-def analyze_urls(urls_input: Any) -> dict[str, Any]:
+def analyze_urls(urls_input: Any, context: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     Analyze suspicious URLs extracted from an email message.
 
@@ -911,7 +1313,7 @@ def analyze_urls(urls_input: Any) -> dict[str, Any]:
     risk_distribution = {"none": 0, "low": 0, "medium": 0, "high": 0, "critical": 0}
 
     for raw_url, meta in normalized_items:
-        res = _analyze_single_url(raw_url, source_metadata=meta)
+        res = _analyze_single_url(raw_url, source_metadata=meta, analysis_context=context)
         results.append(res)
 
         host = res.get("hostname")

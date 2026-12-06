@@ -79,7 +79,15 @@ STATUS_EMPTY_INPUT: str = "empty_input"
 VERDICT_PHISHING: str = "phishing"
 VERDICT_LEGITIMATE: str = "legitimate"
 VERDICT_UNKNOWN: str = "unknown"
+VERDICT_UNCERTAIN: str = "uncertain"
 VERDICT_INCONCLUSIVE: str = "inconclusive"
+
+# Five explicit AI output policy classifications (Section 5.4)
+POLICY_PHISHING_DETECTED: str = "PHISHING INDICATORS DETECTED"
+POLICY_NO_STRONG_PHISHING: str = "NO STRONG PHISHING INDICATORS DETECTED"
+POLICY_UNCERTAIN: str = "UNCERTAIN"
+POLICY_MODEL_UNAVAILABLE: str = "MODEL UNAVAILABLE"
+POLICY_UNSUPPORTED_LABELS: str = "UNSUPPORTED MODEL LABELS"
 
 MODEL_STATUS_LOADED: str = "loaded"
 MODEL_STATUS_UNAVAILABLE: str = "unavailable"
@@ -94,10 +102,10 @@ INTERP_EMPTY_INPUT: str = "empty_input"
 
 # Standard Forensic Limitations
 FORENSIC_LIMITATIONS: list[str] = [
+    "Default model (aamoshdahal/email-phishing-distilbert-finetuned) exhibits elevated false-positive sensitivity to routine banking/financial terminology (frequently emitting LABEL_1 on statements) and requires intent corroboration.",
     "Language models can be evaded by adversarial rephrasing, prompt injection, or benign-padding techniques.",
-    "Model was trained on specific historical corpora and may exhibit domain shift on novel phishing tactics.",
     "Classification evaluates extracted subject and body text only; it does not verify headers, SPF/DKIM, or URL safety.",
-    "Softmax confidence represents internal model distribution probability, not calibrated real-world risk.",
+    "Softmax confidence represents internal model distribution probability, NOT calibrated real-world probability of maliciousness.",
 ]
 
 # ---------------------------------------------------------------------------
@@ -244,12 +252,15 @@ def load_model_and_tokenizer(
 # ===========================================================================
 
 def _strip_html_tags(html_str: str) -> str:
-    """Strip HTML markup and unescape HTML entities to extract visible text."""
+    """Strip HTML markup, CSS/scripts, comments, hidden tracking text, and decode entities."""
     if not html_str:
         return ""
-    # Remove script and style elements
-    clean = re.sub(r"(?is)<(script|style).*?>.*?(</\1>)", "", html_str)
-    # Remove HTML tags
+    # Remove HTML comments, head, script, and style blocks completely
+    clean = re.sub(r"(?is)<!--.*?-->", " ", html_str)
+    clean = re.sub(r"(?is)<(head|script|style|noscript|title).*?>.*?(</\1>)", " ", clean)
+    # Strip zero-width / invisible tracking characters
+    clean = re.sub(r"[\u200b\u200c\u200d\ufeff]+", "", clean)
+    # Remove remaining HTML tags
     clean = re.sub(r"(?is)<.*?>", " ", clean)
     # Unescape HTML entities
     clean = html.unescape(clean)
@@ -257,6 +268,116 @@ def _strip_html_tags(html_str: str) -> str:
     clean = re.sub(r"\s+([.,;:!?])", r"\1", clean)
     # Normalize whitespace
     return " ".join(clean.split())
+
+
+def _trim_boilerplate_and_quotes(text: str) -> str:
+    """
+    Strip noisy trailing quoted reply chains and standard unsubscribe/disclaimer blocks
+    exceeding normal body content so DistilBERT focuses on the primary email text.
+    """
+    if not text:
+        return ""
+    cleaned = re.split(
+        r"(?:\r?\n\s*-{3,}\s*Original\s+Message\s*-{3,}|\r?\n\s*On\s+.{5,80}\s+wrote:\s*\r?\n)",
+        text,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    return cleaned.strip() or text.strip()
+
+
+# Protective bank advisories ("never share OTP/PIN") must NOT be flagged as credential theft
+_PROTECTIVE_ADVISORY_RE = re.compile(
+    r"(?:never|do\s+not|don't|will\s+never|does\s+not)\s+"
+    r"(?:ask\s+(?:you\s+)?(?:for|to\s+share)|share|disclose|reveal|provide|enter)\s+"
+    r"[^\n.]{0,80}\b(?:otp|pin|password|cvv|passcode|credentials?|verification\s+code)\b",
+    re.IGNORECASE,
+)
+
+_PHISHING_INTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "credential_harvesting_lure",
+        re.compile(
+            r"\b(?:"
+            r"verify\s+your\s+(?:identity|account|credentials?|login|banking\s+details?|kyc)|"
+            r"confirm\s+your\s+(?:password|pin|credentials?|login|identity)|"
+            r"enter\s+your\s+(?:password|pin|login\s+credentials?)|"
+            r"update\s+(?:your\s+)?(?:kyc|pan|bank\s+details?|billing\s+credentials?)\s+(?:immediately|urgently|now|here)|"
+            r"click\s+(?:here|below|the\s+link)\s+to\s+(?:verify|unlock|restore|reactivate|confirm)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "otp_or_sensitive_card_solicitation",
+        re.compile(
+            r"\b(?:"
+            r"(?:share|enter|provide|send|submit|confirm|reply\s+with)\s+(?:your\s+|the\s+)?(?:otp|one[- ]time\s+password|cvv|atm\s+pin|mpin|card\s+number|ssn|verification\s+code)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "urgent_account_suspension_threat",
+        re.compile(
+            r"\b(?:"
+            r"(?:account|access|card|profile)\s+(?:has\s+been|will\s+be|was|is)\s+(?:suspended|locked|frozen|blocked|restricted|deactivated|terminated)|"
+            r"(?:suspicious|unauthorized|unusual)\s+(?:activity|login|sign[- ]in)\s+(?:detected|on\s+your\s+account)|"
+            r"(?:avoid|prevent)\s+(?:permanent\s+)?(?:suspension|closure|deactivation|blocking)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "security_tampering_or_forced_action",
+        re.compile(
+            r"\b(?:"
+            r"(?:disable|turn\s+off|bypass)\s+(?:2fa|mfa|two[- ]factor)|"
+            r"act\s+(?:now|immediately)\s+or\s+your\s+account"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_ROUTINE_CONTEXT_RE = re.compile(
+    r"\b(?:"
+    r"demat|account\s+statement|monthly\s+statement|charge\s+statement|transaction\s+(?:statement|summary|confirmation)|"
+    r"maintenance\s+charges?|opening\s+balance|closing\s+balance|dp\s+id|holding\s+statement|consolidated\s+account|"
+    r"payment\s+receipt|invoice\s+(?:attached|summary|number)|order\s+confirmation|subscription\s+renewal|"
+    r"university\s+(?:notice|portal|schedule)|examination\s+(?:schedule|timetable)|application\s+(?:status|update)|"
+    r"internship\s+(?:update|offer|schedule)|no\s+action\s+(?:is\s+)?required|for\s+your\s+(?:records|information)|"
+    r"this\s+is\s+(?:an\s+)?(?:automated|system[- ]generated)\s+(?:notification|statement|receipt)|"
+    r"customer\s+care\s+is\s+available|you\s+requested\s+a\s+password\s+reset"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def assess_textual_phishing_intent(subject: str, body: str) -> dict[str, Any]:
+    """
+    Evaluate concrete phishing-intent solicitation cues vs. routine transactional/financial
+    context after masking defensive bank anti-phishing advisories ('never share OTP/PIN').
+    """
+    combined = f"{subject or ''}\n{body or ''}".strip()
+    if not combined:
+        return {
+            "phishing_intent_cues": [],
+            "routine_context_cues": [],
+            "intent_corroborated": False,
+            "is_routine_without_phishing_intent": False,
+        }
+
+    masked_for_intent = _PROTECTIVE_ADVISORY_RE.sub(" [PROTECTIVE_ADVISORY] ", combined)
+    intent_cues = [label for label, pat in _PHISHING_INTENT_RULES if pat.search(masked_for_intent)]
+    routine_cues = sorted({m.group(0).lower() for m in _ROUTINE_CONTEXT_RE.finditer(combined)})
+
+    return {
+        "phishing_intent_cues": intent_cues,
+        "routine_context_cues": routine_cues[:8],
+        "intent_corroborated": bool(intent_cues),
+        "is_routine_without_phishing_intent": bool(routine_cues) and not bool(intent_cues),
+    }
 
 
 
@@ -288,22 +409,22 @@ def extract_clean_text(email_data: Any) -> tuple[str, str, str, str]:
             html_text = email_data["body"].get("html")
 
             if plain and isinstance(plain, str) and plain.strip():
-                body = plain.strip()
+                body = _trim_boilerplate_and_quotes(plain.strip())
                 text_source = "plain_text"
             elif html_text and isinstance(html_text, str) and html_text.strip():
-                body = _strip_html_tags(html_text)
+                body = _trim_boilerplate_and_quotes(_strip_html_tags(html_text))
                 text_source = "html_stripped"
 
         # Case B: Direct dictionary with subject/body or text
         if not body and "body" in email_data and isinstance(email_data["body"], str):
-            body = email_data["body"].strip()
+            body = _trim_boilerplate_and_quotes(email_data["body"].strip())
             text_source = "direct_body"
 
         if not subject and "subject" in email_data and isinstance(email_data["subject"], str):
             subject = email_data["subject"].strip()
 
         if not body and "text" in email_data and isinstance(email_data["text"], str):
-            body = email_data["text"].strip()
+            body = _trim_boilerplate_and_quotes(email_data["text"].strip())
             text_source = "direct_text"
 
     elif isinstance(email_data, str):
@@ -540,10 +661,13 @@ def analyze_email_text(
             "raw_model_output": None,
             "classification": {
                 "semantic_verdict": VERDICT_INCONCLUSIVE,
+                "output_policy": POLICY_UNCERTAIN,
                 "confidence": None,
                 "interpretation_status": INTERP_EMPTY_INPUT,
                 "mapping_evidence": None,
             },
+            "output_policy": POLICY_UNCERTAIN,
+            "intent_analysis": assess_textual_phishing_intent("", ""),
             "risk_indication": "inconclusive",
             "confidence_assessment": {
                 "model_confidence": None,
@@ -618,10 +742,13 @@ def analyze_email_text(
             "raw_model_output": None,
             "classification": {
                 "semantic_verdict": VERDICT_UNKNOWN,
+                "output_policy": POLICY_MODEL_UNAVAILABLE,
                 "confidence": None,
                 "interpretation_status": INTERP_MODEL_UNAVAILABLE if model_status == MODEL_STATUS_UNAVAILABLE else INTERP_INFERENCE_ERROR,
                 "mapping_evidence": None,
             },
+            "output_policy": POLICY_MODEL_UNAVAILABLE,
+            "intent_analysis": assess_textual_phishing_intent(subject, body),
             "risk_indication": "inconclusive",
             "confidence_assessment": {
                 "model_confidence": None,
@@ -650,12 +777,51 @@ def analyze_email_text(
             "Trailing content was not evaluated by the model."
         )
 
-    # 6. Derive explainable risk indication without overclaiming
-    if semantic_verdict == VERDICT_PHISHING:
-        risk_indication = "high" if confidence >= 0.85 else "medium"
+    # 6. Intent/context corroboration & Output Policy Resolution (Sections 5.3 & 5.4)
+    intent_info = assess_textual_phishing_intent(subject, body)
+    intent_corroboration_status = "verified_raw_label_only"
+
+    if interp_status == INTERP_UNVERIFIED:
+        output_policy = POLICY_UNSUPPORTED_LABELS
+        risk_indication = "inconclusive"
+        intent_corroboration_status = "unsupported_model_labels"
+    elif semantic_verdict == VERDICT_PHISHING:
+        if intent_info["is_routine_without_phishing_intent"]:
+            # Financial/institutional statements frequently trigger LABEL_1 in this DistilBERT checkpoint
+            # despite containing zero credential/OTP/coercion lures; downgrade to UNCERTAIN.
+            semantic_verdict = VERDICT_UNCERTAIN
+            output_policy = POLICY_UNCERTAIN
+            risk_indication = "inconclusive"
+            intent_corroboration_status = "routine_context_without_phishing_intent"
+            warnings.append(
+                f"Model emitted raw label '{raw_label}' on routine financial or institutional terminology "
+                "without actionable phishing-intent cues; output set to UNCERTAIN to prevent false-positive scoring."
+            )
+        elif confidence < 0.60:
+            semantic_verdict = VERDICT_UNCERTAIN
+            output_policy = POLICY_UNCERTAIN
+            risk_indication = "inconclusive"
+            intent_corroboration_status = "low_model_confidence"
+        else:
+            output_policy = POLICY_PHISHING_DETECTED
+            intent_corroboration_status = (
+                "corroborated_by_actionable_intent"
+                if intent_info["intent_corroborated"]
+                else "model_only_uncorroborated_by_text_cues"
+            )
+            risk_indication = "high" if confidence >= 0.85 else "medium"
     elif semantic_verdict == VERDICT_LEGITIMATE:
-        risk_indication = "none" if confidence >= 0.85 else "low"
+        if confidence < 0.60:
+            semantic_verdict = VERDICT_UNCERTAIN
+            output_policy = POLICY_UNCERTAIN
+            risk_indication = "inconclusive"
+            intent_corroboration_status = "low_model_confidence"
+        else:
+            output_policy = POLICY_NO_STRONG_PHISHING
+            intent_corroboration_status = "consistent_benign_text"
+            risk_indication = "none" if confidence >= 0.85 else "low"
     else:
+        output_policy = POLICY_UNCERTAIN
         risk_indication = "inconclusive"
 
     return {
@@ -679,10 +845,14 @@ def analyze_email_text(
         },
         "classification": {
             "semantic_verdict": semantic_verdict,
+            "output_policy": output_policy,
             "confidence": confidence,
             "interpretation_status": interp_status,
+            "intent_corroboration": intent_corroboration_status,
             "mapping_evidence": mapping_evidence,
         },
+        "output_policy": output_policy,
+        "intent_analysis": intent_info,
         "risk_indication": risk_indication,
         "confidence_assessment": {
             "model_confidence": confidence,

@@ -450,5 +450,175 @@ class TestNetworkSafetyGuarantees(unittest.TestCase):
                     self.assertNotIn("IP_HOST_GLOBAL", ind_ids)
 
 
+class TestDomainRelationshipAndThirdPartyResources(unittest.TestCase):
+    """Regression suite for PSL institutional suffixes, third-party CDN hosts, and token brand checks."""
+
+    def test_institutional_bank_in_domain_not_flagged_as_subdomain_spoofing(self):
+        for target in (
+            "https://www.assets.icici.bank.in/statements/monthly.pdf",
+            "http://www.assets.icici.bank.in",
+            "https://www.assets.kotak.bank.in/portal/info",
+        ):
+            with self.subTest(url=target):
+                rep = analyze_urls(target, context={"sender_domain": "icici.bank.in"})
+                res = rep["results"][0]
+                ind_ids = [i["id"] for i in res["indicators"]]
+                self.assertNotIn("BRAND_SPOOFING_IN_SUBDOMAIN", ind_ids)
+                self.assertNotIn("BRAND_NAME_MISMATCH", ind_ids)
+                self.assertIn(res["domain_info"]["domain_relationship"], ("known_brand_domain", "institutional_registry_domain"))
+                self.assertEqual(res["domain_info"]["suffix"], "bank.in")
+
+    def test_google_fonts_and_gstatic_passive_infrastructure_not_flagged_as_spoof(self):
+        for target in (
+            "https://fonts.googleapis.com/css2?family=Roboto:wght@400;700&display=swap",
+            "https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Mu4mxK.woff2",
+        ):
+            with self.subTest(url=target):
+                rep = analyze_urls(target)
+                res = rep["results"][0]
+                self.assertEqual(res["heuristic_risk_score"], 0)
+                self.assertEqual(res["resource_context"], "passive_resource")
+                self.assertEqual(res["domain_info"]["domain_relationship"], "legitimate_third_party_infrastructure")
+                self.assertEqual(res["indicators"], [])
+
+    def test_infrastructure_host_with_payload_or_credentials_still_flagged(self):
+        rep = analyze_urls([
+            "http://fonts.googleapis.com/evil/dropper.exe",
+            "https://user:pass@fonts.googleapis.com/login",
+        ])
+        ind0 = [i["id"] for i in rep["results"][0]["indicators"]]
+        ind1 = [i["id"] for i in rep["results"][1]["indicators"]]
+        self.assertIn("SUSPICIOUS_PAYLOAD_DOWNLOAD", ind0)
+        self.assertIn("EMBEDDED_CREDENTIALS", ind1)
+
+    def test_dictionary_words_and_token_boundaries_prevent_false_brand_matches(self):
+        rep = analyze_urls("https://purchase-portal.example/order/123")
+        res = rep["results"][0]
+        self.assertFalse(any("BRAND" in i["id"] for i in res["indicators"]))
+        self.assertEqual(res["heuristic_risk_score"], 0)
+
+    def test_genuine_icici_and_bank_impersonation_still_detected(self):
+        rep = analyze_urls([
+            "https://icici-kyc-verify.evil.example/login",
+            "https://verify-icici-account.example/otp",
+        ])
+        self.assertTrue(any(i["id"] == "BRAND_SPOOFING_IN_SUBDOMAIN" for i in rep["results"][0]["indicators"]))
+        self.assertTrue(any(i["id"] == "BRAND_NAME_MISMATCH" for i in rep["results"][1]["indicators"]))
+        self.assertEqual(rep["results"][0]["domain_info"]["domain_relationship"], "suspicious_brand_impersonation")
+
+    def test_uncorroborated_brand_token_stays_medium_not_automatic_high(self):
+        rep = analyze_urls("https://paypal.unrelated-partner.example/about")
+        res = rep["results"][0]
+        brand_ind = next(i for i in res["indicators"] if i["id"] == "BRAND_SPOOFING_IN_SUBDOMAIN")
+        self.assertEqual(brand_ind["severity"], "medium")
+        self.assertLess(res["heuristic_risk_score"], 30)
+
+    def test_open_commercial_suffix_spoofs_flagged_and_commercial_domains_not_institutional(self):
+        """Defect A: unrestricted co.in/com.au/net.in/org.in suffixes must not bypass brand mismatch checks."""
+        for spoof_url, expected_dom, expected_suf in (
+            ("https://paypal.co.in/login", "paypal", "co.in"),
+            ("https://chase.com.au/verify", "chase", "com.au"),
+            ("https://apple.net.in/signin", "apple", "net.in"),
+            ("https://microsoft.org.in/account", "microsoft", "org.in"),
+        ):
+            with self.subTest(url=spoof_url):
+                rep = analyze_urls(spoof_url)
+                res = rep["results"][0]
+                ind_ids = [i["id"] for i in res["indicators"]]
+                self.assertIn("BRAND_NAME_MISMATCH", ind_ids)
+                self.assertEqual(res["domain_info"]["domain"], expected_dom)
+                self.assertEqual(res["domain_info"]["suffix"], expected_suf)
+                self.assertNotEqual(res["domain_info"]["domain_relationship"], "institutional_registry_domain")
+                self.assertEqual(res["domain_info"]["domain_relationship"], "suspicious_brand_impersonation")
+                self.assertGreaterEqual(res["heuristic_risk_score"], 30)
+
+        # Unrelated ordinary commercial domain is neutral_external_domain, never institutional_registry_domain
+        rep_comm = analyze_urls("https://vendor-shop.co.in/catalog/item")
+        self.assertEqual(rep_comm["results"][0]["domain_info"]["domain_relationship"], "neutral_external_domain")
+        self.assertEqual(rep_comm["results"][0]["heuristic_risk_score"], 0)
+
+    def test_multi_tenant_cloud_navigation_vs_passive_resource_contexts(self):
+        """Defect B: passive CDN fonts stay benign, while tenant navigation links carrying brand lures are caught."""
+        # A & B: Google Fonts stylesheets & woff2 fonts remain passive and benign
+        fonts_rep = analyze_urls([
+            "https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap",
+            "https://fonts.gstatic.com/s/inter/v1/inter.woff2",
+        ])
+        for item in fonts_rep["results"]:
+            self.assertEqual(item["resource_context"], "passive_resource")
+            self.assertEqual(item["domain_info"]["domain_relationship"], "legitimate_third_party_infrastructure")
+            self.assertEqual(item["indicators"], [])
+            self.assertEqual(item["heuristic_risk_score"], 0)
+
+        # C & D: Multi-tenant cloud navigation links with brand lures must trigger brand impersonation
+        cloud_phish = analyze_urls([
+            "https://paypal-login.d1234.cloudfront.net/signin",
+            "https://paypal-login.storage.googleapis.com/verify",
+            "https://amazon-verify.d5678.cloudfront.net/login",
+            "https://microsoft-signin.blob.core.windows.net/auth",
+        ])
+        for item in cloud_phish["results"]:
+            ind_ids = [i["id"] for i in item["indicators"]]
+            self.assertEqual(item["resource_context"], "navigation_link")
+            self.assertEqual(item["domain_info"]["domain_relationship"], "suspicious_brand_impersonation")
+            self.assertIn("BRAND_SPOOFING_IN_SUBDOMAIN", ind_ids)
+            self.assertGreaterEqual(item["heuristic_risk_score"], 35)
+
+        # E: Neutral CDN passive asset & neutral non-spoof cloud link do not become universally high risk
+        benign_cdn = analyze_urls([
+            "https://d1234.cloudfront.net/assets/header.png",
+            "https://d1234.cloudfront.net/portal/release-notes",
+        ])
+        self.assertEqual(benign_cdn["results"][0]["resource_context"], "passive_resource")
+        self.assertEqual(benign_cdn["results"][0]["heuristic_risk_score"], 0)
+        self.assertEqual(benign_cdn["results"][1]["resource_context"], "navigation_link")
+        self.assertEqual(benign_cdn["results"][1]["domain_info"]["domain_relationship"], "multi_tenant_cloud_hosting")
+        self.assertEqual(benign_cdn["results"][1]["heuristic_risk_score"], 0)
+
+        # F & G: Payloads & credentials on infra hosts detected; passive vs navigation produce distinct outcomes
+        abuse_rep = analyze_urls([
+            "https://cdn.jsdelivr.net/npm/pkg/style.css",
+            "http://fonts.googleapis.com/evil/payload.exe",
+            "https://user:pass@d1234.cloudfront.net/login",
+        ])
+        self.assertEqual(abuse_rep["results"][0]["heuristic_risk_score"], 0)
+        self.assertIn("SUSPICIOUS_PAYLOAD_DOWNLOAD", [i["id"] for i in abuse_rep["results"][1]["indicators"]])
+        self.assertIn("EMBEDDED_CREDENTIALS", [i["id"] for i in abuse_rep["results"][2]["indicators"]])
+
+    def test_cloud_cdn_static_extensions_do_not_bypass_suspicious_hostname_checks(self):
+        """Stage 3: .css/.png/.js paths on cloud/CDN hosts must not neutralize brand spoofing or credentials."""
+        # Suspicious brand-impersonating hostnames with .css / .png / .js must be caught
+        for bad_url, expected_ind in (
+            ("https://paypal-login.d1234.cloudfront.net/theme.css", "BRAND_SPOOFING_IN_SUBDOMAIN"),
+            ("https://paypal.d1234.cloudfront.net/logo.png", "BRAND_SPOOFING_IN_SUBDOMAIN"),
+            ("https://paypal-login.storage.googleapis.com/assets/app.js", "SUSPICIOUS_PAYLOAD_DOWNLOAD"),
+            ("https://user:pass@d1234.cloudfront.net/assets/header.css", "EMBEDDED_CREDENTIALS"),
+        ):
+            with self.subTest(url=bad_url):
+                rep = analyze_urls(bad_url)
+                res = rep["results"][0]
+                ind_ids = [i["id"] for i in res["indicators"]]
+                self.assertIn(expected_ind, ind_ids)
+                self.assertNotEqual(res["resource_context"], "passive_resource")
+                self.assertGreater(res["heuristic_risk_score"], 0)
+                if "paypal" in bad_url:
+                    self.assertIn("BRAND_SPOOFING_IN_SUBDOMAIN", ind_ids)
+                    self.assertEqual(res["domain_info"]["domain_relationship"], "suspicious_brand_impersonation")
+
+        # Benign CloudFront static .css & Google Fonts CSS/WOFF2 remain passive and 0 score
+        for clean_url in (
+            "https://d1234.cloudfront.net/assets/header.css",
+            "https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap",
+            "https://fonts.gstatic.com/s/inter/v1/inter.woff2",
+        ):
+            with self.subTest(clean_url=clean_url):
+                rep = analyze_urls(clean_url)
+                res = rep["results"][0]
+                self.assertEqual(res["resource_context"], "passive_resource")
+                self.assertEqual(res["domain_info"]["domain_relationship"], "legitimate_third_party_infrastructure")
+                self.assertEqual(res["indicators"], [])
+                self.assertEqual(res["heuristic_risk_score"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -536,7 +536,14 @@ def run_forensic_pipeline(
 
         # 5. Module 3: URL Threat Analysis
         try:
-            url_result = analyze_urls(parsed_email.get("urls", []))
+            from email.utils import parseaddr as _parse_addr_hdr
+            meta_hdr = parsed_email.get("email_metadata") or {}
+            _, from_email_hdr = _parse_addr_hdr(str(meta_hdr.get("from") or ""))
+            sender_dom_ctx = from_email_hdr.rsplit("@", 1)[1].strip().lower() if "@" in from_email_hdr else None
+            url_result = analyze_urls(
+                parsed_email.get("urls", []),
+                context={"sender_domain": sender_dom_ctx} if sender_dom_ctx else None,
+            )
             modules_executed.append("url_analyzer")
             if url_result.get("warnings"):
                 warnings.extend(url_result["warnings"])
@@ -751,10 +758,13 @@ def build_dashboard_view_data(pipeline_res: dict[str, Any]) -> dict[str, Any]:
         intel = u_item.get("threat_intel") or {}
         ip_lit = u_item.get("ip_literal") if isinstance(u_item.get("ip_literal"), dict) else {}
         host_scope = str(ip_lit.get("ip_type_label") or "domain") if u_item.get("is_ip_literal") else "domain"
+        dom_info = u_item.get("domain_info") if isinstance(u_item.get("domain_info"), dict) else {}
         url_rows.append({
             "Defanged URL": defanged_u or "(Empty)",
             "Hostname / Domain": u_item.get("hostname") or "(None)",
             "Host Scope": host_scope,
+            "Resource Context": str(u_item.get("resource_context") or "navigation_link"),
+            "Domain Relationship": str(dom_info.get("domain_relationship") or "unknown_relationship"),
             "Analysis Status": str(u_item.get("analysis_status", "analyzed")),
             "Risk Score": u_item.get("heuristic_risk_score", 0),
             "Risk Level": str(u_item.get("risk_level", "none")).upper(),
@@ -835,6 +845,8 @@ def build_dashboard_view_data(pipeline_res: dict[str, Any]) -> dict[str, Any]:
         {"Attribute": "Model Architecture", "Value": model_meta.get("architecture", "DistilBertForSequenceClassification")},
         {"Attribute": "Inference Device", "Value": str(model_meta.get("device", "unknown"))},
         {"Attribute": "Execution Status", "Value": str(model_meta.get("model_status", "unknown"))},
+        {"Attribute": "Output Policy", "Value": str(classification.get("output_policy") or ai_data.get("output_policy") or "unknown")},
+        {"Attribute": "Intent Corroboration", "Value": str(classification.get("intent_corroboration") or "not_evaluated")},
         {"Attribute": "Local Files Only", "Value": str(model_meta.get("local_files_only", True))},
         {"Attribute": "Interpretation Status", "Value": str(classification.get("interpretation_status", "unknown"))},
         {"Attribute": "Text Source Evaluated", "Value": str(text_meta.get("text_source", "unknown"))},
@@ -868,6 +880,11 @@ def build_dashboard_view_data(pipeline_res: dict[str, Any]) -> dict[str, Any]:
         "verdict": str(
             ai_class_view.get("semantic_verdict")
             or (ai_data.get("verdict") if isinstance(ai_data, dict) else None)
+            or "unknown"
+        ),
+        "output_policy": str(
+            ai_class_view.get("output_policy")
+            or (ai_data.get("output_policy") if isinstance(ai_data, dict) else None)
             or "unknown"
         ),
         "confidence": ai_conf_view,

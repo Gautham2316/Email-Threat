@@ -1364,23 +1364,31 @@ if pipeline_res:
             classification = ai_view_data.get("classification", {})
             model_meta = ai_view_data.get("model_metadata", {})
 
-            col_ai1, col_ai2, col_ai3 = st.columns(3)
+            col_ai1, col_ai2, col_ai3, col_ai4 = st.columns(4)
             with col_ai1:
                 verdict_val = classification.get("semantic_verdict") or ai_view_data.get("verdict", "unknown")
                 st.metric("AI Semantic Verdict", str(verdict_val).upper())
             with col_ai2:
+                policy_val = classification.get("output_policy") or ai_view_data.get("output_policy") or "UNKNOWN"
+                st.metric("AI Output Policy", str(policy_val))
+            with col_ai3:
                 confidence_val = classification.get("confidence")
                 if confidence_val is None:
                     confidence_val = ai_view_data.get("confidence")
                 conf_display = f"{confidence_val:.4f}" if isinstance(confidence_val, (int, float)) else "N/A"
                 st.metric("Model Softmax Confidence", conf_display)
-            with col_ai3:
+            with col_ai4:
                 st.metric("Analysis Status", str(ai_view_data.get("analysis_status", "unknown")).upper())
 
             if model_meta.get("model_status") == "unavailable":
                 st.error(
                     f"AI Model Unavailable: {model_meta.get('error_reason') or 'Local model unavailable.'} "
                     "AI intent classification was skipped without manufacturing a benign or phishing verdict."
+                )
+            elif str(classification.get("output_policy") or ai_view_data.get("output_policy") or "").upper() == "UNCERTAIN":
+                st.info(
+                    "AI Output Marked UNCERTAIN: Raw transformer label lacked corroborating credential/OTP/coercion "
+                    "intent cues or confidence was below threshold; Pillar 3 awarded 0 threat points."
                 )
 
             if discrepancy.get("has_discrepancy"):
@@ -1406,6 +1414,7 @@ if pipeline_res:
                         "Evidence ID": ev.get("id"),
                         "Pillar": ev.get("pillar"),
                         "Severity": ev.get("severity", "none").upper(),
+                        "Confidence Category": ev.get("confidence_category", "heuristic"),
                         "Base Pts": ev.get("base_points", 0),
                         "Count": ev.get("occurrence_count", 1),
                         "Raw Pts": ev.get("raw_points", 0),

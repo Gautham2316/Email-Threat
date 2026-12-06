@@ -1393,6 +1393,21 @@ def _build_url_section(
 
     if not url_findings:
         story.append(Paragraph("<i>No malicious or suspicious heuristic indicators detected in extracted links.</i>", styles["Body"]))
+        if isinstance(results, list) and results:
+            ctx_notes = []
+            for r in results[:8]:
+                if isinstance(r, dict):
+                    dom_i = r.get("domain_info") if isinstance(r.get("domain_info"), dict) else {}
+                    ctx_notes.append(
+                        f"{_safe_xml(r.get('hostname') or r.get('defanged_url') or 'link', max_len=60)}: "
+                        f"context={_safe_xml(r.get('resource_context') or 'navigation_link')}, "
+                        f"relationship={_safe_xml(dom_i.get('domain_relationship') or 'neutral')}"
+                    )
+            if ctx_notes:
+                story.append(Paragraph(
+                    f"<font size=7.2 color='#475569'><b>Extracted Link Contexts:</b> {'; '.join(ctx_notes)}</font>",
+                    styles["Body"],
+                ))
         story.append(Spacer(1, 8))
         return story
 
@@ -2326,12 +2341,25 @@ def _build_ai_section(
     else:
         conf_pct = "N/A (not executed)"
 
+    output_policy = (
+        classification.get("output_policy")
+        or ai_data.get("output_policy")
+        or "N/A"
+    )
+    intent_corr = classification.get("intent_corroboration") or "not_evaluated"
+
     ai_rows = [
         [
             Paragraph("AI Semantic Verdict:", styles["TableCellBold"]),
             Paragraph(f"<b>{_safe_xml(str(verdict).upper())}</b> (Raw: {_safe_xml(raw_label)})", styles["TableCellBold"]),
             Paragraph("Model Architecture:", styles["TableCellBold"]),
             Paragraph(_safe_xml(model_name, max_len=80), styles["TableCell"]),
+        ],
+        [
+            Paragraph("AI Output Policy:", styles["TableCellBold"]),
+            Paragraph(f"<b>{_safe_xml(str(output_policy), max_len=60)}</b>", styles["TableCell"]),
+            Paragraph("Intent Corroboration:", styles["TableCellBold"]),
+            Paragraph(_safe_xml(str(intent_corr), max_len=60), styles["TableCell"]),
         ],
         [
             Paragraph("Internal Softmax Confidence:", styles["TableCellBold"]),
@@ -2873,8 +2901,10 @@ def _build_evidence_chain_table(
     safeguard = _safe_ledger_integer(meta.get("single_signal_safeguard_reduction"))
     floor = _safe_ledger_integer(meta.get("critical_floor_adjustment"))
     clamp = _safe_ledger_integer(meta.get("clamp_adjustment"), allow_negative=True)
-    if clamp is not None and clamp > 0:
-        clamp = None
+    if clamp is not None:
+        # Floor clamping (clamp > 0) is only valid when final_score == 0; ceiling clamping (clamp < 0) only at 100.
+        if (clamp > 0 and final_score != 0) or (clamp < 0 and final_score != 100):
+            clamp = None
     capped_pillars = _safe_ledger_integer(meta.get("capped_pillar_scores_sum"))
     synergy = _safe_ledger_integer(meta.get("synergy_bonus"))
     adjustments_available = all(value is not None for value in (mitigation, safeguard, floor, clamp))

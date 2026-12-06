@@ -25,6 +25,7 @@ if SRC_DIR not in sys.path:
 
 from dashboard_pipeline import (
     run_forensic_pipeline,
+    build_dashboard_view_data,
     validate_email_input,
     extract_safe_email_preview,
     defang_content_text,
@@ -718,6 +719,182 @@ class TestDashboardPipelineBECIntegration(unittest.TestCase):
             k: v["max_possible"] for k, v in res_normal["risk_report"]["pillar_scores"].items()
         }
         self.assertEqual(actual_caps, expected_caps)
+
+
+class TestBalancedLegitimateAndMaliciousCorpus(unittest.TestCase):
+    """Section 10 end-to-end balanced corpus regression tests across pipeline, dashboard view, ledger, and PDF."""
+
+    @staticmethod
+    def _build_eml(from_hdr: str, subject: str, body: str, *, html_body: str | None = None, reply_to: str | None = None, return_path: str | None = None) -> bytes:
+        hdrs = [
+            f"From: {from_hdr}",
+            f"To: recipient@acme.example",
+            f"Subject: {subject}",
+            "Date: Sun, 06 Dec 2026 12:00:00 +0000",
+            "Message-ID: <corpus-test@acme.example>",
+            "MIME-Version: 1.0",
+        ]
+        if reply_to:
+            hdrs.insert(1, f"Reply-To: {reply_to}")
+        if return_path:
+            hdrs.insert(0, f"Return-Path: <{return_path}>")
+        if html_body:
+            b = "CORPUS_MIME_BOUNDARY"
+            hdrs.append(f'Content-Type: multipart/alternative; boundary="{b}"')
+            raw = "\r\n".join(hdrs) + f"\r\n\r\n--{b}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n--{b}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html_body}\r\n--{b}--\r\n"
+            return raw.encode("utf-8")
+        hdrs.append("Content-Type: text/plain; charset=utf-8")
+        return ("\r\n".join(hdrs) + "\r\n\r\n" + body + "\r\n").encode("utf-8")
+
+    def test_icici_demat_and_google_fonts_worst_case_label1_stays_low_with_pdf_dashboard_parity(self):
+        """Reproduce exact Demat + Google Fonts scenario under worst-case LABEL_1 (0.9989) without hardcoding exceptions."""
+        import tempfile
+        from report_generator import generate_forensic_pdf
+
+        demat_html = (
+            '<html><head><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400&display=swap"></head>'
+            '<body><img src="https://www.assets.icici.bank.in/assets/banner.png" />'
+            '<p>Dear Customer, Your monthly Demat account charge statement for DP ID 123456 is ready. '
+            'Total monthly charges: Rs 59.00. No action is required. '
+            'View font asset at https://fonts.gstatic.com/s/inter/v1/font.woff2</p>'
+            '<p>Never share your OTP, PIN, or password with anyone.</p></body></html>'
+        )
+        eml = self._build_eml(
+            '"ICICI Bank" <customernotification@icici.bank.in>',
+            "Monthly Demat Account Charge Statement",
+            "Dear Customer, Your monthly Demat account charge statement for DP ID 123456 is ready. Total monthly charges: Rs 59.00. No action is required. Never share your OTP, PIN, or password with anyone.",
+            html_body=demat_html,
+            return_path="customernotification@icici.bank.in",
+        )
+
+        # Simulate worst-case model checkpoint emitting LABEL_1 (99.89%) on financial text
+        worst_case_loader = lambda **kw: ("tok", "mod", "loaded", None)
+        with patch("ai_text_analyzer.load_model_and_tokenizer", side_effect=worst_case_loader), \
+             patch("ai_text_analyzer.run_model_inference", return_value={
+                 "predicted_index": 1,
+                 "raw_label": "LABEL_1",
+                 "confidence": 0.9989,
+                 "probabilities": {"LABEL_0": 0.0011, "LABEL_1": 0.9989},
+                 "is_truncated": False,
+                 "token_count": 48,
+             }):
+            res = run_forensic_pipeline(eml, allow_live_dns=False)
+
+        risk = res["risk_report"]
+        ai = res["ai_result"]
+        urls = res["url_result"]
+        dash = build_dashboard_view_data(res)
+
+        self.assertLessEqual(risk["risk_score"], 19)
+        self.assertEqual(risk["pillar_scores"]["url_threats"]["score"], 0)
+        self.assertEqual(risk["pillar_scores"]["ai_content_analysis"]["score"], 0)
+        self.assertEqual(risk["scoring_metadata"]["synergy_bonus"], 0)
+        self.assertEqual(ai["output_policy"], "UNCERTAIN")
+        self.assertEqual(res["bec_analysis"]["bec_risk_level"], "none")
+        for u in urls["results"]:
+            self.assertFalse(any("BRAND" in ind["id"] for ind in u["indicators"]))
+
+        # Verify PDF and Dashboard agree identically
+        with tempfile.TemporaryDirectory() as tmpd:
+            pdf_out = os.path.join(tmpd, "demat_repaired.pdf")
+            pdf_res = generate_forensic_pdf(
+                email_data=res["parsed_email"],
+                auth_data=res["auth_result"],
+                url_data=res["url_result"],
+                routing_data=res["routing_result"],
+                ai_data=res["ai_result"],
+                bec_data=res["bec_analysis"],
+                risk_data=risk,
+                output_path=pdf_out,
+                case_id="CORPUS-DEMAT-01",
+            )
+            self.assertEqual(pdf_res["status"], "success")
+            self.assertEqual(pdf_res["risk_score"], risk["risk_score"])
+            self.assertTrue(dash["score_equation"].endswith(f"= {risk['risk_score']}"))
+
+    def test_legitimate_email_corpus_low_risk_and_non_malicious(self):
+        """Balanced benign categories (banking, uni, job, orders, receipts, newsletters, CDN, PDF) stay <= 19."""
+        benign_cases = [
+            ("gmail_personal", '"Alex" <alex.user@gmail.com>', "Weekend brunch", "Hey, are we still meeting at 11 AM Saturday?"),
+            ("other_bank", '"HDFC Bank Alerts" <alerts@hdfc.bank.in>', "Monthly Account Statement", "Your monthly account statement is available. No action is required."),
+            ("university", '"Registrar Office" <registrar@university.edu.example>', "Semester Schedule", "Notice: updated examination timetable posted on the student portal https://portal.university.edu.example/schedule"),
+            ("job_update", '"HR Recruiting" <careers@partnercorp.example>', "Application Update", "Thank you for applying for the Software Intern role. Interview schedule follows."),
+            ("payment_receipt", '"Store Billing" <receipts@merchant.example>', "Payment Receipt #8821", "Thank you for your payment. Your payment receipt is ready for your records."),
+            ("routine_invoice", '"Vendor AP" <billing@vendor.example>', "Invoice #402 Summary", "Monthly SaaS invoice summary attached for your records."),
+            ("order_conf", '"Shop Orders" <orders@retail.example>', "Order Confirmation #199", "Order confirmation: your parcel will arrive Thursday. Track at https://retail.example/orders/199"),
+            ("pwd_reset_info", '"Account Notice" <noreply@service.example>', "Password reset confirmation", "You requested a password reset. If this was you, ignore this informational receipt."),
+            ("subscription", '"Cloud Reader" <billing@reader.example>', "Subscription Renewal Notice", "Your annual subscription renewal processed cleanly for your records."),
+            ("newsletter_cdn", '"Tech Digest" <news@digest.example>', "Weekly Newsletter", "Read issues at https://digest.example/issue12 asset https://fonts.googleapis.com/css2?family=Open+Sans and https://cdn.jsdelivr.net/npm/lib/style.css"),
+        ]
+        benign_ai = {
+            "analysis_status": "success",
+            "output_policy": "NO STRONG PHISHING INDICATORS DETECTED",
+            "classification": {"semantic_verdict": "legitimate", "output_policy": "NO STRONG PHISHING INDICATORS DETECTED", "confidence": 0.94},
+            "model_metadata": {"model_status": "loaded", "model_id": "stub"},
+        }
+        with patch("dashboard_pipeline.analyze_email_text", return_value=benign_ai):
+            for name, sender, subj, body in benign_cases:
+                with self.subTest(case=name):
+                    eml = self._build_eml(sender, subj, body)
+                    res = run_forensic_pipeline(eml, allow_live_dns=False)
+                    self.assertLessEqual(res["risk_report"]["risk_score"], 19, msg=f"False positive on {name}: {res['risk_report']}")
+                    self.assertEqual(res["bec_analysis"]["bec_risk_level"], "none")
+
+    def test_malicious_corpus_retains_threat_and_escalation_detection(self):
+        """Malicious phishing, impersonation, OTP lures, attachments, homographs, and BEC remain accurately flagged."""
+        malicious_cases = [
+            (
+                "bank_impersonation",
+                '"ICICI Security" <alert@evil-bank-verify.example>',
+                "URGENT Account Suspended",
+                "Suspicious activity detected. Verify your credentials and OTP immediately at https://icici-kyc-verify.evil.example/login",
+                True,
+            ),
+            (
+                "typosquat_cred_otp",
+                '"PayPal Support" <help@paypa1-restore.example>',
+                "Urgent: Confirm your OTP now",
+                "Your account will be suspended. Enter your password and share your OTP at http://secure.paypa1-restore.evil.example/login",
+                True,
+            ),
+            (
+                "homograph_url",
+                '"Account Notice" <notice@alerts.example>',
+                "Security check required",
+                "Confirm your login at https://xn--pple-43d.evil.example/verify",
+                True,
+            ),
+            (
+                "path_traversal_redirect",
+                '"Billing Desk" <bill@portal.example>',
+                "Verify billing",
+                "Inspect https://evil.example/portal/../../login?next=http://drop.example/verify and verify credentials immediately",
+                True,
+            ),
+        ]
+        phish_ai = {
+            "analysis_status": "success",
+            "output_policy": "PHISHING INDICATORS DETECTED",
+            "classification": {"semantic_verdict": "phishing", "output_policy": "PHISHING INDICATORS DETECTED", "confidence": 0.99, "intent_corroboration": "corroborated_by_actionable_intent"},
+            "intent_analysis": {"intent_corroborated": True, "phishing_intent_cues": ["credential_harvesting_lure"]},
+            "model_metadata": {"model_status": "loaded", "model_id": "stub"},
+        }
+        with patch("dashboard_pipeline.analyze_email_text", return_value=phish_ai):
+            for name, sender, subj, body, expect_elevated in malicious_cases:
+                with self.subTest(case=name):
+                    eml = self._build_eml(sender, subj, body)
+                    res = run_forensic_pipeline(eml, allow_live_dns=False)
+                    if expect_elevated:
+                        self.assertGreaterEqual(res["risk_report"]["risk_score"], 40, msg=f"Missed threat {name}: {res['risk_report']}")
+
+        # Verify bundled attachment_mismatch_demo.eml & bec_gift_card_demo.eml retain full detections
+        with patch("dashboard_pipeline.analyze_email_text", return_value=phish_ai):
+            att_res = run_forensic_pipeline(os.path.join(SAMPLES_DIR, "attachment_mismatch_demo.eml"), allow_live_dns=False)
+            bec_res = run_forensic_pipeline(os.path.join(SAMPLES_DIR, "bec_gift_card_demo.eml"), trusted_org_domains=["acme.example"], allow_live_dns=False)
+        self.assertGreaterEqual(att_res["risk_report"]["risk_score"], 40)
+        self.assertEqual(att_res["risk_report"]["pillar_scores"]["attachment_threats"]["score"], 35)
+        self.assertEqual(bec_res["bec_analysis"]["bec_risk_level"], "high")
+        self.assertTrue(bec_res["bec_analysis"]["escalation_recommended"])
 
 
 if __name__ == "__main__":

@@ -2496,9 +2496,9 @@ class TestReportGeneratorAttachmentSection(unittest.TestCase):
             url_result=url_res,
             ai_result=ai_data,
         )
-        # Expect URL=20 (cap 35) + AI=25 (cap 25) + synergy=10 = 55 total composite
+        # Expect URL=20 (cap 35) + AI=25 (cap 25) + synergy=0 (uncalibrated AI + medium doc IP) = 45 total composite
         self.assertEqual(risk_data["pillar_scores"]["url_threats"]["score"], 20)
-        self.assertEqual(risk_data["risk_score"], 55)
+        self.assertEqual(risk_data["risk_score"], 45)
 
         pdf_path = os.path.join(self.temp_dir.name, "doc_url_reconcile.pdf")
         res = generate_forensic_pdf(
@@ -2524,7 +2524,7 @@ class TestReportGeneratorAttachmentSection(unittest.TestCase):
         self.assertIn("CUMULATIVE URL PILLAR RECONCILIATION:", text)
         self.assertIn("+20 / 35", text)
         self.assertIn("URL_IP_HOST_DOCUMENTATION", text)
-        self.assertIn("Ledger plus adjustments (55) matches final score exactly.", text)
+        self.assertIn("Ledger plus adjustments (45) matches final score exactly.", text)
 
     def test_bec_pdf_high_bec_with_low_composite_shows_page1_callout_and_section_6b(self):
         """HIGH BEC alongside 25/100 composite renders Page 1 escalation + Section 6B without altering composite score."""
@@ -2759,6 +2759,68 @@ class TestReportGeneratorAttachmentSection(unittest.TestCase):
         self.assertNotIn("vp.real@corp.example", text)
         self.assertNotIn("finance.contact@corp.example", text)
         self.assertIn("[redacted]@evil.example", text)
+
+    def test_pdf_positive_clamp_reconciliation_and_dashboard_parity(self):
+        """Defect C: non-empty evidence mitigated below zero (e.g. 5 - 10 + 5 = 0) reconciles cleanly in both Dashboard and PDF."""
+        from dashboard_pipeline import build_dashboard_view_data
+
+        email_data = {
+            "email_metadata": {
+                "subject": "Weekly Digest",
+                "from": "Updates <updates@news.example>",
+                "to": ["reader@corp.example"],
+                "return_path": "updates@news.example",
+            },
+            "file_metadata": {"filename": "mitigated_http.eml", "file_size_bytes": 512},
+            "body": {"plain_text": "Read updates at http://news.example/article"},
+            "attachments": [],
+        }
+        url_res = analyze_urls(["http://news.example/article"])
+        auth_res = {"spf": {"independent_result": "not_checked"}, "dkim": {"overall_result": "pass"}, "dmarc": {"result": "not_checked"}}
+        risk_data = calculate_email_risk(parsed_email=email_data, auth_result=auth_res, url_result=url_res)
+
+        self.assertEqual(risk_data["risk_score"], 0)
+        meta = risk_data["scoring_metadata"]
+        self.assertEqual(meta["capped_pillar_scores_sum"], 5)
+        self.assertEqual(meta["mitigation_discount"], 10)
+        self.assertEqual(meta["clamp_adjustment"], 5)
+
+        dash = build_dashboard_view_data({"risk_report": risk_data, "parsed_email": email_data, "auth_result": auth_res, "url_result": url_res})
+        self.assertEqual(dash["score_equation"], "5 + 0 - 10 + (5) = 0")
+
+        pdf_path = os.path.join(self.temp_dir.name, "positive_clamp_parity.pdf")
+        pdf_res = generate_forensic_pdf(
+            email_data=email_data, auth_data=auth_res, url_data=url_res, risk_data=risk_data, output_path=pdf_path, case_id="CLAMP-POS-01"
+        )
+        self.assertEqual(pdf_res["status"], "success")
+        self.assertEqual(pdf_res["risk_score"], 0)
+        text = self._extract_pdf_text_streams(pdf_path)
+        self.assertIn("Ledger plus adjustments (0) matches final score exactly.", text)
+        self.assertIn("clamp_adjustment (5)", text)
+        self.assertNotIn("reconciliation unavailable", text)
+
+        # Also verify ordinary zero clamp, positive unclamped score, and empty evidence behave cleanly
+        for risk_in, expected_substr in (
+            (
+                {
+                    "risk_score": 0,
+                    "evidence": [],
+                    "scoring_metadata": {"capped_pillar_scores_sum": 0, "synergy_bonus": 0, "mitigation_discount": 0, "single_signal_safeguard_reduction": 0, "critical_floor_adjustment": 0, "clamp_adjustment": 0},
+                },
+                "No evidence entries were recorded",
+            ),
+            (
+                {
+                    "risk_score": 15,
+                    "evidence": [{"pillar": "url_threats", "indicator": "ok", "severity": "medium", "occurrence_count": 1, "raw_points": 15, "dampened_points": 15, "pillar_cap_reduction": 0, "score_contribution": 15, "explanation": "Valid."}],
+                    "scoring_metadata": {"capped_pillar_scores_sum": 15, "synergy_bonus": 0, "mitigation_discount": 0, "single_signal_safeguard_reduction": 0, "critical_floor_adjustment": 0, "clamp_adjustment": 0},
+                },
+                "Ledger plus adjustments (15) matches final score exactly.",
+            ),
+        ):
+            p2 = os.path.join(self.temp_dir.name, f"clamp_case_{risk_in['risk_score']}.pdf")
+            generate_forensic_pdf(email_data=email_data, risk_data=risk_in, output_path=p2)
+            self.assertIn(expected_substr, self._extract_pdf_text_streams(p2))
 
 
 if __name__ == "__main__":
