@@ -896,6 +896,66 @@ class TestBalancedLegitimateAndMaliciousCorpus(unittest.TestCase):
         self.assertEqual(bec_res["bec_analysis"]["bec_risk_level"], "high")
         self.assertTrue(bec_res["bec_analysis"]["escalation_recommended"])
 
+    def test_icici_direct_synthetic_email_offline_reconciliation_and_pdf_parity(self):
+        """Stage 4: Synthetic ICICI Direct email with LABEL_1 99.66%, DKIM/DMARC PASS, SPF NOT_CHECKED stays low risk."""
+        import tempfile
+        from report_generator import generate_forensic_pdf
+
+        html_body = (
+            '<html><head><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400"></head>'
+            '<body><img src="https://www.icicidirect.com/assets/logo.png" />'
+            '<p>Dear Investor, Your ICICI Direct portfolio summary and mutual funds SIP statement are ready. '
+            'Investments in securities market are subject to market risks. Customer care is available at '
+            '<a href="https://www.icicidirect.com">icicidirect</a> or '
+            '<a href="https://mailcontent.icicidirect.com/digest">digest</a> or '
+            '<a href="https://secure.icicidirect.com/Trading/Home">portal</a> or '
+            '<a href="https://icicidirectsuper.onelink.me/1234abcd">app</a>. '
+            'Never share your OTP, PIN, or password with anyone.</p></body></html>'
+        )
+        eml = self._build_eml(
+            '"ICICIdirect" <alerts@mailcontent.icicidirect.com>',
+            "ICICIdirect Portfolio Summary & Market Digest",
+            "Dear Investor, Your ICICI Direct portfolio summary and mutual funds SIP statement are ready. Never share your OTP, PIN, or password.",
+            html_body=html_body,
+            return_path="alerts@mailcontent.icicidirect.com",
+        )
+        auth_ok = {
+            "spf": {"independent_result": "not_checked", "dns_policy": {"lookup_result": "not_checked"}},
+            "dkim": {"overall_result": "pass", "signatures": [{"domain": "mailcontent.icicidirect.com", "selector": "s1"}]},
+            "dmarc": {"result": "pass", "policy": {"p": "reject"}, "alignment": {"dkim": {"result": "pass", "mode": "relaxed"}}},
+            "spoofing_detected": False,
+        }
+        worst_case_loader = lambda **kw: ("tok", "mod", "loaded", None)
+        with patch("dashboard_pipeline.verify_authentication", return_value=auth_ok), \
+             patch("ai_text_analyzer.load_model_and_tokenizer", side_effect=worst_case_loader), \
+             patch("ai_text_analyzer.run_model_inference", return_value={
+                 "predicted_index": 1, "raw_label": "LABEL_1", "confidence": 0.9966,
+                 "probabilities": {"LABEL_0": 0.0034, "LABEL_1": 0.9966}, "is_truncated": False, "token_count": 42,
+             }):
+            res = run_forensic_pipeline(eml, allow_live_dns=False)
+
+        risk = res["risk_report"]
+        self.assertLessEqual(risk["risk_score"], 19)
+        self.assertEqual(risk["pillar_scores"]["url_threats"]["score"], 5)
+        self.assertEqual(risk["pillar_scores"]["ai_content_analysis"]["score"], 0)
+        self.assertEqual(risk["scoring_metadata"]["synergy_bonus"], 0)
+        self.assertEqual(risk["scoring_metadata"]["mitigation_discount"], 20)
+        self.assertEqual(res["ai_result"]["output_policy"], "UNCERTAIN")
+        self.assertEqual(res["bec_analysis"]["bec_risk_level"], "none")
+        self.assertEqual(res["routing_result"]["geolocation_summary"]["provider_used"], "None")
+
+        dash = build_dashboard_view_data(res)
+        with tempfile.TemporaryDirectory() as tmpd:
+            pdf_out = os.path.join(tmpd, "icicidirect_stage4.pdf")
+            pdf_res = generate_forensic_pdf(
+                email_data=res["parsed_email"], auth_data=res["auth_result"], url_data=res["url_result"],
+                routing_data=res["routing_result"], ai_data=res["ai_result"], bec_data=res["bec_analysis"],
+                risk_data=risk, output_path=pdf_out, case_id="STAGE4-DIRECT-01",
+            )
+            self.assertEqual(pdf_res["status"], "success")
+            self.assertEqual(pdf_res["risk_score"], risk["risk_score"])
+            self.assertTrue(dash["score_equation"].endswith(f"= {risk['risk_score']}"))
+
 
 if __name__ == "__main__":
     unittest.main()

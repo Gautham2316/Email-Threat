@@ -2997,8 +2997,9 @@ def _build_evidence_chain_table(
             f"<b>MATHEMATICAL AUDIT TRAIL:</b><br/>"
             f"<font name='Courier' size=6.5>{_safe_xml(expected_formula)}</font><br/>"
             f"<i>Evidence Ledger Accounting: validated ledger has {tot_raw} raw points - {tot_raw - tot_damp} dampening "
-            f"- {abs(tot_cap_adj)} cap adjustment = {tot_contrib} contribution. "
-            f"This contribution plus the validated scoring adjustments reconciles to final score {final_score}.</i>"
+            f"- {abs(tot_cap_adj)} cap adjustment = {tot_contrib} contribution "
+            f"(Five-Pillar sum {capped_pillars} + synergy bonus {synergy} = {tot_contrib}; "
+            f"minus mitigation discount {mitigation} and adjustments reconciles to final score {final_score}).</i>"
         )
     else:
         audit_text = (

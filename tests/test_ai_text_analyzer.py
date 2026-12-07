@@ -610,6 +610,30 @@ class TestAIOutputPolicyAndFinancialFalsePositiveGuard(unittest.TestCase):
         )
         self.assertEqual(rep_benign["output_policy"], "NO STRONG PHISHING INDICATORS DETECTED")
 
+    def test_brokerage_sip_and_routine_investor_mail_downgraded_while_payment_theft_caught(self):
+        """Stage 4: Routine brokerage/SIP/digest emails emitting LABEL_1 become UNCERTAIN, while phishing stays HIGH."""
+        for routine_msg in (
+            "Subject: Mutual Fund SIP Execution Alert\n\nYour systematic investment plan installment of Rs 5000 has been processed cleanly.",
+            "Subject: Contract Note & Trade Confirmation\n\nDear Investor, Your NSE/BSE equity delivery contract note and portfolio summary are ready. Investments in securities market are subject to market risks.",
+            "Subject: ICICIdirect Weekly Market Digest\n\nExplore our weekly market digest and mutual funds insights for your portfolio.",
+        ):
+            with self.subTest(snippet=routine_msg[:42]):
+                rep = analyze_email_text(routine_msg, config={"custom_classifier": self._phish_stub(conf=0.9966)})
+                self.assertEqual(rep["raw_model_output"]["raw_label"], "LABEL_1")
+                self.assertEqual(rep["output_policy"], "UNCERTAIN")
+                self.assertEqual(rep["classification"]["semantic_verdict"], "uncertain")
+
+        # Actionable credential theft + urgent account suspension stays corroborated PHISHING even with mutual-fund words
+        phish_msg = (
+            "Subject: URGENT Mutual Fund Account Suspended\n\n"
+            "Suspicious login detected. Verify your credentials and share your OTP immediately or your account will be frozen."
+        )
+        rep_phish = analyze_email_text(phish_msg, config={"custom_classifier": self._phish_stub(conf=0.9966)})
+        self.assertEqual(rep_phish["output_policy"], "PHISHING INDICATORS DETECTED")
+        self.assertEqual(rep_phish["classification"]["semantic_verdict"], VERDICT_PHISHING)
+        self.assertTrue(rep_phish["intent_analysis"]["intent_corroborated"])
+        self.assertEqual(rep_phish["risk_indication"], "high")
+
 
 if __name__ == "__main__":
     unittest.main()

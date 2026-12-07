@@ -619,6 +619,47 @@ class TestDomainRelationshipAndThirdPartyResources(unittest.TestCase):
                 self.assertEqual(res["indicators"], [])
                 self.assertEqual(res["heuristic_risk_score"], 0)
 
+    def test_icici_direct_first_party_domains_and_onelink_redirect_context(self):
+        """Stage 4: ICICI Direct org/subdomains, image assets, and clean aligned OneLink vs suspicious redirectors."""
+        # Legitimate ICICI Direct domains, subdomains & passive image asset (sender = icicidirect.com)
+        clean_rep = analyze_urls(
+            [
+                "https://www.icicidirect.com",
+                "https://mailcontent.icicidirect.com/research/q3-outlook",
+                "https://secure.icicidirect.com/Trading/Home",
+                "https://www.icicidirect.com/assets/logo.png",
+                "https://fonts.googleapis.com/css2?family=Inter:wght@400",
+                "https://fonts.gstatic.com/s/inter/v1/inter.woff2",
+            ],
+            context={"sender_domain": "icicidirect.com"},
+        )
+        for res in clean_rep["results"]:
+            self.assertEqual(res["heuristic_risk_score"], 0, msg=f"False positive on {res['original_url']}: {res}")
+            self.assertEqual(res["indicators"], [])
+
+        # Legitimate aligned OneLink app deep-link gets low informational redirector note, NOT brand spoofing
+        aligned_ol = analyze_urls(
+            "https://icicidirectsuper.onelink.me/1234abcd",
+            context={"sender_domain": "icicidirect.com"},
+        )["results"][0]
+        self.assertEqual(aligned_ol["domain_info"]["domain_relationship"], "third_party_redirect_domain")
+        self.assertEqual([i["id"] for i in aligned_ol["indicators"]], ["THIRD_PARTY_REDIRECT_DOMAIN"])
+        self.assertEqual(aligned_ol["heuristic_risk_score"], 5)
+
+        # Suspicious third-party redirects, ICICI lookalikes, cloud static lures & double encoding stay flagged
+        bad_cases = (
+            ("https://paypal-login.onelink.me/verify", {"sender_domain": "icicidirect.com"}, "BRAND_SPOOFING_IN_SUBDOMAIN"),
+            ("https://icici-kyc.onelink.me/login", {"sender_domain": "icicidirect.com"}, "BRAND_SPOOFING_IN_SUBDOMAIN"),
+            ("https://icici-direct-verify.evil.example/login", None, "BRAND_SPOOFING_IN_SUBDOMAIN"),
+            ("https://icicidirect-security.example/otp", None, "BRAND_NAME_MISMATCH"),
+            ("https://evil.example/portal/%252e%252e/login", None, "DOUBLE_PERCENT_ENCODING"),
+        )
+        for bad_u, ctx, expected_id in bad_cases:
+            with self.subTest(url=bad_u):
+                r = analyze_urls(bad_u, context=ctx)["results"][0]
+                self.assertIn(expected_id, [i["id"] for i in r["indicators"]])
+                self.assertGreater(r["heuristic_risk_score"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()

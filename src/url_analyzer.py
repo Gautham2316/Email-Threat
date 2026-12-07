@@ -128,6 +128,16 @@ DANGEROUS_SCHEMES: frozenset[str] = frozenset({
 })
 
 # ---------------------------------------------------------------------------
+# Third-party mobile attribution / deep-link redirect infrastructure
+# (Distinct from direct first-party ownership and generic spam URL shorteners.)
+# ---------------------------------------------------------------------------
+THIRD_PARTY_LINK_MANAGEMENT_DOMAINS: frozenset[str] = frozenset({
+    "onelink.me",
+    "app.link",
+    "page.link",
+})
+
+# ---------------------------------------------------------------------------
 # Regulated institutional suffixes that may not be split in bundled PSL snapshots
 # (Excludes open commercial suffixes such as co.in, net.in, org.in, com.au.)
 # ---------------------------------------------------------------------------
@@ -406,7 +416,7 @@ def _match_brand_token(label: str, brand: str) -> tuple[bool, bool]:
         return False, False
     tokens = [t for t in re.split(r"[.\-_]+", label.lower()) if t]
     suffix_alt = "|".join(_BRAND_IMPERSONATION_COMPOUND_SUFFIXES)
-    prefix_re = re.compile(rf"^(?:my|the|go|e|i)?{re.escape(brand)}(?:{suffix_alt}|$)")
+    prefix_re = re.compile(rf"^(?:my|the|go|e|i)?{re.escape(brand)}(?:{suffix_alt}|$)$")
     suffix_re = re.compile(rf"^(?:{suffix_alt}){re.escape(brand)}$")
 
     for tok in tokens:
@@ -482,6 +492,21 @@ def _has_suspicious_hostname_cues(
     return False
 
 
+def _sender_family_brands(sender_org_domain: str) -> set[str]:
+    """Return targeted brands whose documented corporate ownership includes sender_org_domain."""
+    if not sender_org_domain:
+        return set()
+    s_org = sender_org_domain.lower().strip()
+    matched: set[str] = set()
+    for b, owned in BRAND_OWNED_DOMAINS.items():
+        if s_org in owned:
+            matched.add(b)
+    for b, canonical in TARGETED_BRANDS.items():
+        if s_org == canonical:
+            matched.add(b)
+    return matched
+
+
 def _classify_domain_relationship(
     hostname: str | None,
     subdomain: str,
@@ -495,7 +520,8 @@ def _classify_domain_relationship(
     """
     Classify the URL domain relationship and optional sender-domain alignment.
     Alignment with sender is descriptive only and NEVER treated as cryptographic authentication.
-    Distinguishes dedicated static resource CDNs from multi-tenant cloud navigation targets.
+    Distinguishes dedicated static resource CDNs from multi-tenant cloud navigation targets
+    and third-party app-attribution/redirect domains.
     Returns (relationship, brand_domain_matched, sender_alignment).
     """
     if not hostname or not org_domain:
@@ -506,6 +532,9 @@ def _classify_domain_relationship(
         sender_alignment = "aligned_with_sender" if org_domain == sender_org_domain else "different_from_sender"
 
     h_low = hostname.lower().rstrip(".")
+    if org_domain in THIRD_PARTY_LINK_MANAGEMENT_DOMAINS:
+        return "third_party_redirect_domain", org_domain, sender_alignment
+
     if h_low in LEGITIMATE_INFRASTRUCTURE_HOSTS:
         if resource_context == "passive_resource" and not has_suspicious_host:
             return "legitimate_third_party_infrastructure", org_domain, sender_alignment
@@ -940,11 +969,64 @@ def _analyze_single_url(
         or any(kw in combined_text_for_brand for kw in PHISHING_KEYWORDS)
     )
 
-    # Exempt brand spoofing checks ONLY for verified first-party brand domains or
-    # genuinely passive static-library CDN fetches without suspicious hostname cues.
+    # Track third-party attribution/redirect services (e.g., onelink.me) distinctly from spoofing.
+    sender_brands = _sender_family_brands(sender_org)
+    if domain_relationship == "third_party_redirect_domain":
+        sub_tokens = [t for t in re.split(r"[^a-z0-9]+", subdomain.lower()) if t]
+        sub_has_auth_lure = any(t in _HOSTNAME_SUSPICIOUS_TOKENS for t in sub_tokens)
+        sub_matches_sender_brand = bool(
+            subdomain
+            and sender_brands
+            and any(_match_brand_token(subdomain, b)[0] and not _match_brand_token(subdomain, b)[1] for b in sender_brands)
+        )
+        sender_dom_label = sender_org.split(".", 1)[0] if sender_org else ""
+        sub_prefixes_sender_brand = bool(
+            subdomain
+            and len(sender_dom_label) >= 4
+            and subdomain.lower().startswith(sender_dom_label)
+        )
+        sub_clean_for_sender = bool(
+            subdomain
+            and not has_credentials
+            and not is_homograph
+            and not has_brand_corroboration
+            and not sub_has_auth_lure
+            and raw_scheme == "https"
+            and resource_context != "payload_download"
+            and (sub_matches_sender_brand or sub_prefixes_sender_brand)
+        )
+        indicators.append({
+            "id": "THIRD_PARTY_REDIRECT_DOMAIN",
+            "title": (
+                f"Third-Party App/Link Redirector ({org_domain})"
+                if sub_clean_for_sender
+                else f"Third-Party Redirect Service ({org_domain})"
+            ),
+            "description": (
+                (
+                    f"URL routes via third-party mobile deep-link/redirect service '{org_domain}' "
+                    f"aligned with sender domain family '{sender_org}', without credential-harvesting cues."
+                )
+                if sub_clean_for_sender
+                else (
+                    f"URL routes via third-party redirect/attribution platform '{org_domain}', "
+                    "masking final destination offline."
+                )
+            ),
+            "severity": "low",
+            "score_contribution": 5,
+            "evidence": f"{hostname} ({org_domain})",
+        })
+        skip_brand_checks_for_redirect = sub_clean_for_sender
+    else:
+        skip_brand_checks_for_redirect = False
+
+    # Exempt brand spoofing checks ONLY for verified first-party brand domains,
+    # clean sender-aligned mobile attribution links, or passive static-library CDN fetches.
     h_low_check = (hostname or "").lower().rstrip(".")
     skip_brand_checks = (
         domain_relationship == "known_brand_domain"
+        or skip_brand_checks_for_redirect
         or (
             not has_suspicious_host
             and not has_credentials
@@ -1072,8 +1154,13 @@ def _analyze_single_url(
             "evidence": original_url,
         })
 
-    # Phishing action keywords count (use token boundary matching & skip passive font assets)
-    combined_text = f"{hostname or ''} {raw_path} {raw_query}".lower()
+    # Phishing action keywords count (use token boundary matching & skip passive font assets;
+    # on verified first-party known_brand_domain hosts, inspect path/query rather than legitimate portal prefixes like 'secure.')
+    combined_text = (
+        f"{raw_path} {raw_query}".lower()
+        if domain_relationship == "known_brand_domain"
+        else f"{hostname or ''} {raw_path} {raw_query}".lower()
+    )
     if resource_context == "passive_resource":
         matched_phish_words = []
     else:

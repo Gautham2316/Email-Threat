@@ -922,14 +922,14 @@ def _evaluate_url_threats(
                 severity = "medium"
                 if not explanation:
                     explanation = "URL uses bare public IP address instead of registered domain."
-        elif any(term in ind_id for term in ("SHORTENER", "HIGH_RISK_TLD", "TLD", "INSECURE_HTTP")):
+        elif any(term in ind_id for term in ("SHORTENER", "REDIRECT", "HIGH_RISK_TLD", "TLD", "INSECURE_HTTP")):
             if "INSECURE_HTTP" in ind_id and all(int(it.get("score_contribution", 5)) <= 2 for it in items if isinstance(it, dict)):
                 base_score = 2
             else:
                 base_score = 5
             severity = "low"
             if not explanation:
-                explanation = "Informational heuristic risk indicator (shortener, high-abuse TLD, or unencrypted HTTP)."
+                explanation = "Informational heuristic risk indicator (shortener, third-party redirector, high-abuse TLD, or unencrypted HTTP)."
         else:
             base_score = 5
             severity = "low"
@@ -949,8 +949,12 @@ def _evaluate_url_threats(
         norm_ind = ind_id.lower()
         if "shortener" in norm_ind:
             indicator_label = "shortener_service"
+        elif "redirect" in norm_ind:
+            indicator_label = "third_party_redirect_domain"
         elif "tld" in norm_ind:
             indicator_label = "high_risk_tld"
+        elif "brand_name_mismatch" in norm_ind:
+            indicator_label = "brand_name_mismatch"
         elif "brand" in norm_ind:
             indicator_label = "brand_in_subdomain"
         elif "payload" in norm_ind or "exe" in norm_ind:

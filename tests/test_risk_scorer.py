@@ -1923,6 +1923,21 @@ class TestAuthStatusesAndUncertainAIScoring(unittest.TestCase):
         self.assertEqual(meta["clamp_adjustment"], 5)
         self.assertIn("clamp_adjustment (5)", meta["mathematical_reconciliation"])
 
+    def test_brand_name_mismatch_vs_brand_in_subdomain_and_redirect_indicator_labels(self):
+        """Stage 4: Ledger preserves distinct indicator labels for domain squatting vs subdomain spoof vs redirectors."""
+        from url_analyzer import analyze_urls
+
+        u = analyze_urls([
+            "https://paypal.co.in/login",
+            "https://paypal-login.d1234.cloudfront.net/signin",
+            "https://icicidirectsuper.onelink.me/1234abcd",
+        ], context={"sender_domain": "icicidirect.com"})
+        risk = calculate_email_risk(url_result=u)
+        ind_map = {e["id"]: e["indicator"] for e in risk["evidence"]}
+        self.assertEqual(ind_map.get("URL_BRAND_NAME_MISMATCH"), "brand_name_mismatch")
+        self.assertEqual(ind_map.get("URL_BRAND_SPOOFING_IN_SUBDOMAIN"), "brand_in_subdomain")
+        self.assertEqual(ind_map.get("URL_THIRD_PARTY_REDIRECT_DOMAIN"), "third_party_redirect_domain")
+
 
 if __name__ == "__main__":
     unittest.main()

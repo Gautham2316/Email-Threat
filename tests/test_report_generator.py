@@ -2822,6 +2822,30 @@ class TestReportGeneratorAttachmentSection(unittest.TestCase):
             generate_forensic_pdf(email_data=email_data, risk_data=risk_in, output_path=p2)
             self.assertIn(expected_substr, self._extract_pdf_text_streams(p2))
 
+    def test_pdf_section4_and_section7_preserve_brand_mismatch_indicator_and_synergy_note(self):
+        """Stage 4: Section 7 displays brand_name_mismatch accurately and explains pillar + synergy = ledger subtotal."""
+        email_data = {
+            "email_metadata": {"subject": "Security Alert", "from": "Notice <notice@evil.example>", "to": ["user@corp.example"]},
+            "file_metadata": {"filename": "mismatch_ledger.eml", "size_bytes": 512},
+            "body": {"plain_text": "Visit https://paypal.co.in/login"},
+            "attachments": [],
+        }
+        url_res = analyze_urls(["https://paypal.co.in/login"])
+        auth_res = {"spf": {"independent_result": "fail"}, "dkim": {"overall_result": "fail"}, "dmarc": {"result": "pass"}}
+        risk_data = calculate_email_risk(parsed_email=email_data, auth_result=auth_res, url_result=url_res)
+        self.assertEqual(risk_data["scoring_metadata"]["synergy_bonus"], 10)
+
+        pdf_path = os.path.join(self.temp_dir.name, "brand_mismatch_ledger.pdf")
+        generate_forensic_pdf(
+            email_data=email_data, auth_data=auth_res, url_data=url_res, risk_data=risk_data, output_path=pdf_path, case_id="STAGE4-LEDGER-01"
+        )
+        text = self._extract_pdf_text_streams(pdf_path)
+        self.assertIn("BRAND_NAME_MISMATCH", text)
+        self.assertIn("brand_name_mismatch", text)
+        self.assertIn("Five-Pillar sum", text)
+        self.assertIn("synergy bonus 10", text)
+        self.assertIn("matches final score exactly.", text)
+
 
 if __name__ == "__main__":
     unittest.main()
