@@ -660,6 +660,104 @@ class TestDomainRelationshipAndThirdPartyResources(unittest.TestCase):
                 self.assertIn(expected_id, [i["id"] for i in r["indicators"]])
                 self.assertGreater(r["heuristic_risk_score"], 10)
 
+    def test_sender_aligned_onelink_with_campaign_query_vs_credential_lures(self):
+        """Stage 5/5.1: Campaign query args on verified-sender OneLink skip brand spoof; credential lures stay flagged."""
+        verified_auth = {
+            "dkim": {"overall_result": "pass", "signatures": [{"domain": "mailcontent.icicidirect.com", "result": "pass"}]},
+            "dmarc": {"result": "pass", "domain_checked": "mailcontent.icicidirect.com", "alignment": {"dkim": {"result": "pass", "dkim_d_domain": "mailcontent.icicidirect.com"}}},
+        }
+        for clean_url in (
+            "https://icicidirect.onelink.me/1234?pid=email&c=stock_sip_alert",
+            "https://icicidirectsuper.onelink.me/1234?pid=email&af_web_dp=https%3A%2F%2Fsecure.icicidirect.com%2Faccount",
+        ):
+            with self.subTest(clean_url=clean_url):
+                res = analyze_urls(
+                    clean_url,
+                    context={"sender_domain": "mailcontent.icicidirect.com", "auth_result": verified_auth},
+                )["results"][0]
+                ind_ids = [i["id"] for i in res["indicators"]]
+                self.assertNotIn("BRAND_SPOOFING_IN_SUBDOMAIN", ind_ids)
+                self.assertIn("THIRD_PARTY_REDIRECT_DOMAIN", ind_ids)
+                self.assertEqual(res["domain_info"]["domain_relationship"], "third_party_redirect_domain")
+                self.assertEqual(res["domain_info"]["sender_authentication_status"], "authenticated_aligned")
+
+        for spoof_url in (
+            "https://icicidirect.onelink.me/verify-password",
+            "https://icici-kyc.onelink.me/login",
+            "https://paypal-login.onelink.me/verify",
+        ):
+            with self.subTest(spoof_url=spoof_url):
+                res = analyze_urls(
+                    spoof_url,
+                    context={"sender_domain": "mailcontent.icicidirect.com", "auth_result": verified_auth},
+                )["results"][0]
+                ind_ids = [i["id"] for i in res["indicators"]]
+                self.assertIn("BRAND_SPOOFING_IN_SUBDOMAIN", ind_ids)
+                self.assertGreaterEqual(res["heuristic_risk_score"], 35)
+
+    def test_authenticated_sender_alignment_rules_prevent_forged_from_bypass(self):
+        """Stage 5.1: Only aligned DKIM/DMARC PASS allows sender-aligned redirector handling; forged/missing auth never suppresses."""
+        target = "https://icicidirect.onelink.me/1234?pid=email&c=stock_sip_alert"
+        from_dom = "mailcontent.icicidirect.com"
+
+        # 1-5: Unauthenticated, failed, not_checked, or unrelated-signer cases MUST NOT suppress BRAND_SPOOFING_IN_SUBDOMAIN
+        untrusted_auth_cases = (
+            ("header_only_no_auth", None),
+            ("dkim_none", {"dkim": {"overall_result": "none", "signatures": []}, "dmarc": {"result": "not_checked"}}),
+            ("dkim_fail", {"dkim": {"overall_result": "fail", "signatures": [{"domain": "mailcontent.icicidirect.com", "result": "fail"}]}, "dmarc": {"result": "indeterminate"}}),
+            ("dmarc_fail_even_with_dkim", {"dkim": {"overall_result": "pass", "signatures": [{"domain": "mailcontent.icicidirect.com", "result": "pass"}]}, "dmarc": {"result": "fail"}}),
+            ("dmarc_not_checked_dkim_not_checked", {"dkim": {"overall_result": "not_checked"}, "dmarc": {"result": "not_checked"}}),
+            ("dkim_pass_unrelated_signer", {"dkim": {"overall_result": "pass", "signatures": [{"domain": "unrelated-esp.example", "result": "pass"}]}, "dmarc": {"result": "indeterminate", "alignment": {"dkim": {"result": "fail"}}}}),
+        )
+        for name, auth_payload in untrusted_auth_cases:
+            with self.subTest(case=name):
+                ctx: dict[str, Any] = {"sender_domain": from_dom}
+                if auth_payload is not None:
+                    ctx["auth_result"] = auth_payload
+                res = analyze_urls(target, context=ctx)["results"][0]
+                ind_ids = [i["id"] for i in res["indicators"]]
+                self.assertIn("BRAND_SPOOFING_IN_SUBDOMAIN", ind_ids)
+                self.assertEqual(res["domain_info"]["sender_authentication_status"], "unauthenticated_claim")
+                self.assertEqual(res["domain_info"]["domain_relationship"], "suspicious_brand_impersonation")
+                self.assertGreaterEqual(res["heuristic_risk_score"], 27)
+
+        # Even a spoofed bare boolean without auth_result must NEVER bypass
+        spoofed_bool_res = analyze_urls(target, context={"sender_domain": from_dom, "sender_authenticated": True})["results"][0]
+        self.assertIn("BRAND_SPOOFING_IN_SUBDOMAIN", [i["id"] for i in spoofed_bool_res["indicators"]])
+
+        # 6-7: Aligned DKIM PASS and aligned DMARC PASS establish legitimate sender alignment (including app.link/page.link)
+        aligned_dkim_only = {"dkim": {"overall_result": "pass", "signatures": [{"domain": "icicidirect.com", "result": "pass"}]}, "dmarc": {"result": "not_checked"}}
+        aligned_dmarc = {"dkim": {"overall_result": "none"}, "dmarc": {"result": "pass", "domain_checked": from_dom, "alignment": {"spf": {"result": "pass"}}}}
+        clean_campaign_urls = (
+            "https://icicidirect.onelink.me/1234?pid=email&c=stock_sip",
+            "https://icicidirect.app.link/sip",
+            "https://icicidirect.page.link/sip",
+        )
+        for auth_name, auth_payload in (("aligned_dkim_pass", aligned_dkim_only), ("aligned_dmarc_pass", aligned_dmarc)):
+            for redirect_url in clean_campaign_urls:
+                with self.subTest(auth=auth_name, url=redirect_url):
+                    res = analyze_urls(redirect_url, context={"sender_domain": from_dom, "auth_result": auth_payload})["results"][0]
+                    ind_ids = [i["id"] for i in res["indicators"]]
+                    self.assertNotIn("BRAND_SPOOFING_IN_SUBDOMAIN", ind_ids)
+                    self.assertEqual(ind_ids, ["THIRD_PARTY_REDIRECT_DOMAIN"])
+                    self.assertEqual(res["domain_info"]["sender_authentication_status"], "authenticated_aligned")
+                    self.assertEqual(res["heuristic_risk_score"], 5)
+            alert_res = analyze_urls(target, context={"sender_domain": from_dom, "auth_result": auth_payload})["results"][0]
+            self.assertNotIn("BRAND_SPOOFING_IN_SUBDOMAIN", [i["id"] for i in alert_res["indicators"]])
+            self.assertEqual(alert_res["domain_info"]["sender_authentication_status"], "authenticated_aligned")
+            self.assertLessEqual(alert_res["heuristic_risk_score"], 10)
+
+        # 9: Credential/password lures stay flagged even when aligned DKIM+DMARC PASS
+        for cred_url in (
+            "https://icicidirect.onelink.me/verify-password",
+            "https://icicidirect.app.link/login",
+            "https://icici-kyc.page.link/otp",
+        ):
+            with self.subTest(cred_url=cred_url):
+                res = analyze_urls(cred_url, context={"sender_domain": from_dom, "auth_result": aligned_dkim_only})["results"][0]
+                self.assertIn("BRAND_SPOOFING_IN_SUBDOMAIN", [i["id"] for i in res["indicators"]])
+                self.assertGreaterEqual(res["heuristic_risk_score"], 40)
+
 
 if __name__ == "__main__":
     unittest.main()

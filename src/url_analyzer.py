@@ -507,6 +507,92 @@ def _sender_family_brands(sender_org_domain: str) -> set[str]:
     return matched
 
 
+def _extract_verified_sender_context(
+    sender_domain: str | None,
+    analysis_context: dict[str, Any] | None,
+) -> tuple[bool, str | None, list[str]]:
+    """
+    Determine whether visible From `sender_domain` is cryptographically authenticated.
+    Returns (is_authenticated, verified_org_domain, evidence_tags).
+
+    SECURITY INVARIANTS:
+    - Never infers authentication from visible From domain, display name, HTTPS,
+      redirect domain ownership, or URL query parameters.
+    - Requires explicit `auth_result` (or `auth_evidence`) establishing either:
+      1. DMARC `pass` with aligned domain verification, OR
+      2. DKIM `pass` with an aligned verified signing domain (`d=`).
+    """
+    if not analysis_context or not isinstance(analysis_context, dict):
+        return False, None, []
+
+    from_host = (sender_domain or "").strip().lower().rstrip(".")
+    _, _, _, from_org = _extract_domain_parts(from_host) if from_host else ("", "", "", "")
+    if not from_org:
+        return False, None, []
+
+    auth_data = analysis_context.get("auth_result")
+    if not isinstance(auth_data, dict):
+        auth_data = analysis_context.get("auth_evidence") if isinstance(analysis_context.get("auth_evidence"), dict) else None
+    if not isinstance(auth_data, dict):
+        return False, None, []
+
+    dmarc_info = auth_data.get("dmarc") if isinstance(auth_data.get("dmarc"), dict) else {}
+    dmarc_res = str(dmarc_info.get("result") or dmarc_info.get("status") or "").strip().lower()
+    if dmarc_res == "fail":
+        return False, None, []
+
+    evidence_tags: list[str] = []
+
+    # Path A: DMARC PASS with verified domain alignment
+    if dmarc_res == "pass":
+        domain_checked = str(dmarc_info.get("domain_checked") or "").strip().lower().rstrip(".")
+        domain_checked_org = _extract_domain_parts(domain_checked)[3] if domain_checked else ""
+        if domain_checked_org and domain_checked_org != from_org:
+            return False, None, []
+
+        dmarc_align = dmarc_info.get("alignment")
+        if isinstance(dmarc_align, dict):
+            dkim_aln = dmarc_align.get("dkim") if isinstance(dmarc_align.get("dkim"), dict) else {}
+            spf_aln = dmarc_align.get("spf") if isinstance(dmarc_align.get("spf"), dict) else {}
+            dkim_aln_ok = str(dkim_aln.get("result") or "").strip().lower() == "pass"
+            dkim_d_dom = str(dkim_aln.get("dkim_d_domain") or "").strip().lower().rstrip(".")
+            if dkim_aln_ok and dkim_d_dom:
+                dkim_d_org = _extract_domain_parts(dkim_d_dom)[3]
+                if dkim_d_org != from_org:
+                    dkim_aln_ok = False
+            spf_aln_ok = str(spf_aln.get("result") or "").strip().lower() == "pass"
+            if dkim_aln_ok or spf_aln_ok:
+                evidence_tags.append("dmarc_aligned_pass")
+
+    # Path B: DKIM PASS where verified signing domain (d=) aligns organizationally with From
+    dkim_info = auth_data.get("dkim") if isinstance(auth_data.get("dkim"), dict) else {}
+    dkim_res = str(dkim_info.get("overall_result") or dkim_info.get("status") or "").strip().lower()
+    if dkim_res == "pass":
+        sigs = dkim_info.get("signatures")
+        if isinstance(sigs, list) and sigs:
+            has_explicit_sig_results = any(isinstance(s, dict) and s.get("result") is not None for s in sigs)
+            for sig in sigs:
+                if not isinstance(sig, dict):
+                    continue
+                sig_res_raw = sig.get("result")
+                if has_explicit_sig_results:
+                    if str(sig_res_raw or "").strip().lower() != "pass":
+                        continue
+                elif sig_res_raw is not None and str(sig_res_raw).strip().lower() != "pass":
+                    continue
+                sig_d = str(sig.get("domain") or sig.get("d") or "").strip().lower().rstrip(".")
+                if not sig_d:
+                    continue
+                sig_org = _extract_domain_parts(sig_d)[3]
+                if sig_org == from_org or sig_d == from_host:
+                    evidence_tags.append("dkim_aligned_pass")
+                    break
+
+    if evidence_tags:
+        return True, from_org, evidence_tags
+    return False, None, []
+
+
 def _classify_domain_relationship(
     hostname: str | None,
     subdomain: str,
@@ -799,9 +885,17 @@ def _analyze_single_url(
 
     # Precompute domain structure & resource context for context-aware checks
     subdomain, domain_name, tld_suffix, org_domain = _extract_domain_parts(hostname)
+    raw_sender_domain = (
+        str(analysis_context["sender_domain"]).strip()
+        if isinstance(analysis_context, dict) and analysis_context.get("sender_domain")
+        else ""
+    )
     sender_org = ""
-    if isinstance(analysis_context, dict) and analysis_context.get("sender_domain"):
-        _, _, _, sender_org = _extract_domain_parts(str(analysis_context["sender_domain"]))
+    if raw_sender_domain:
+        _, _, _, sender_org = _extract_domain_parts(raw_sender_domain)
+    sender_authenticated, verified_sender_org, auth_alignment_evidence = _extract_verified_sender_context(
+        raw_sender_domain, analysis_context
+    )
     has_suspicious_host = _has_suspicious_hostname_cues(
         hostname=hostname,
         subdomain=subdomain,
@@ -963,34 +1057,42 @@ def _analyze_single_url(
 
     # Check if corroborating phishing keywords / credentials / dangerous patterns exist
     combined_text_for_brand = f"{hostname or ''} {raw_path} {raw_query}".lower()
+    brand_corr_tokens = [t for t in re.split(r"[^a-z0-9]+", combined_text_for_brand) if t]
     has_brand_corroboration = bool(
         has_credentials
         or is_homograph
         or any(kw in combined_text_for_brand for kw in PHISHING_KEYWORDS)
+        or any(t in _HOSTNAME_SUSPICIOUS_TOKENS for t in brand_corr_tokens)
     )
 
     # Track third-party attribution/redirect services (e.g., onelink.me) distinctly from spoofing.
-    sender_brands = _sender_family_brands(sender_org)
+    # SECURITY: NEVER accept From header alignment alone to suppress brand checks;
+    # require cryptographic DKIM (aligned d=) or DMARC aligned PASS (`sender_authenticated`).
+    sender_brands = _sender_family_brands(verified_sender_org or "") if sender_authenticated else set()
     if domain_relationship == "third_party_redirect_domain":
-        sub_tokens = [t for t in re.split(r"[^a-z0-9]+", subdomain.lower()) if t]
-        sub_has_auth_lure = any(t in _HOSTNAME_SUSPICIOUS_TOKENS for t in sub_tokens)
+        redirect_has_credential_lure = (
+            any(t in _HOSTNAME_SUSPICIOUS_TOKENS for t in brand_corr_tokens)
+            or any(kw in combined_text_for_brand for kw in ("sign-in", "log-in", "re-activate", "suspended", "wallet", "unlock"))
+        )
         sub_matches_sender_brand = bool(
-            subdomain
+            sender_authenticated
+            and subdomain
             and sender_brands
             and any(_match_brand_token(subdomain, b)[0] and not _match_brand_token(subdomain, b)[1] for b in sender_brands)
         )
-        sender_dom_label = sender_org.split(".", 1)[0] if sender_org else ""
+        sender_dom_label = (verified_sender_org or "").split(".", 1)[0] if sender_authenticated else ""
         sub_prefixes_sender_brand = bool(
-            subdomain
+            sender_authenticated
+            and subdomain
             and len(sender_dom_label) >= 4
             and subdomain.lower().startswith(sender_dom_label)
         )
         sub_clean_for_sender = bool(
-            subdomain
+            sender_authenticated
+            and subdomain
             and not has_credentials
             and not is_homograph
-            and not has_brand_corroboration
-            and not sub_has_auth_lure
+            and not redirect_has_credential_lure
             and raw_scheme == "https"
             and resource_context != "payload_download"
             and (sub_matches_sender_brand or sub_prefixes_sender_brand)
@@ -1005,12 +1107,13 @@ def _analyze_single_url(
             "description": (
                 (
                     f"URL routes via third-party mobile deep-link/redirect service '{org_domain}' "
-                    f"aligned with sender domain family '{sender_org}', without credential-harvesting cues."
+                    f"aligned with cryptographically authenticated sender '{verified_sender_org}' "
+                    f"({', '.join(auth_alignment_evidence)}), without credential-harvesting cues."
                 )
                 if sub_clean_for_sender
                 else (
-                    f"URL routes via third-party redirect/attribution platform '{org_domain}', "
-                    "masking final destination offline."
+                    f"URL routes via third-party redirect/attribution platform '{org_domain}' "
+                    "without verified sender authentication or masks final destination offline."
                 )
             ),
             "severity": "low",
@@ -1272,6 +1375,11 @@ def _analyze_single_url(
             "brand_domain": matched_brand_dom,
             "domain_relationship": domain_relationship,
             "sender_domain_alignment": sender_alignment,
+            "sender_authentication_status": (
+                "authenticated_aligned"
+                if sender_authenticated
+                else ("unauthenticated_claim" if sender_org else "not_provided")
+            ),
         },
         "indicators": indicators,
         "warnings": warnings,

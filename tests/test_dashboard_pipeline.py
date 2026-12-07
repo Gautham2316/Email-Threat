@@ -956,6 +956,105 @@ class TestBalancedLegitimateAndMaliciousCorpus(unittest.TestCase):
             self.assertEqual(pdf_res["risk_score"], risk["risk_score"])
             self.assertTrue(dash["score_equation"].endswith(f"= {risk['risk_score']}"))
 
+    def test_stock_sip_notification_worst_case_label1_zero_synergy_and_build_ref(self):
+        """Stage 5: Stock SIP notification with Auth not_checked and LABEL_1 99.66% yields UNCERTAIN AI, 0 synergy, <20 risk."""
+        from dashboard_pipeline import get_local_build_ref, build_soc_header_html
+
+        html_body = (
+            '<html><head><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400"></head>'
+            '<body><p>Your Stock SIP order has been placed on NSE/BSE. '
+            '<a href="https://www.icicidirect.com">Home</a> '
+            '<a href="https://mailcontent.icicidirect.com/sip">SIP</a> '
+            '<a href="https://secure.icicidirect.com/Trading/Home">Portal</a> '
+            '<a href="https://icicidirectsuper.onelink.me/1234?pid=email&amp;af_web_dp=https%3A%2F%2Fwww.icicidirect.com">App</a>'
+            "</p></body></html>"
+        )
+        eml = self._build_eml(
+            '"ICICIdirect" <alerts@mailcontent.icicidirect.com>',
+            "Stock SIP Order Alert",
+            "Your Stock SIP order has been placed. Explore details on www.icicidirect.com.",
+            html_body=html_body,
+            return_path="alerts@mailcontent.icicidirect.com",
+        )
+        worst_case_loader = lambda **kw: ("tok", "mod", "loaded", None)
+        with patch("ai_text_analyzer.load_model_and_tokenizer", side_effect=worst_case_loader), \
+             patch("ai_text_analyzer.run_model_inference", return_value={
+                 "predicted_index": 1, "raw_label": "LABEL_1", "confidence": 0.9966,
+                 "probabilities": {"LABEL_0": 0.0034, "LABEL_1": 0.9966}, "is_truncated": False, "token_count": 30,
+             }):
+            res = run_forensic_pipeline(eml, allow_live_dns=False)
+
+        risk = res["risk_report"]
+        self.assertEqual(res["ai_result"]["output_policy"], "UNCERTAIN")
+        self.assertEqual(risk["pillar_scores"]["ai_content_analysis"]["score"], 0)
+        self.assertEqual(risk["scoring_metadata"]["synergy_bonus"], 0)
+        self.assertLess(risk["risk_score"], 20)
+
+        build_ref = get_local_build_ref()
+        self.assertTrue(build_ref)
+        hdr = build_soc_header_html("CASE-SIP-01", build_ref=build_ref)
+        self.assertIn("BUILD:", hdr)
+
+    def test_pipeline_authenticated_vs_forged_from_redirect_alignment(self):
+        """Stage 5.1: Pipeline grants redirect alignment ONLY for DKIM/DMARC aligned pass; forged From cannot suppress spoofing."""
+        eml = self._build_eml(
+            '"ICICIdirect" <alerts@mailcontent.icicidirect.com>',
+            "Stock SIP Order Notification",
+            "Your Stock SIP order has been placed. Track app link at https://icicidirect.onelink.me/1234?pid=email&c=stock_sip",
+            return_path="alerts@mailcontent.icicidirect.com",
+        )
+        uncertain_ai = {
+            "analysis_status": "success",
+            "output_policy": "UNCERTAIN",
+            "classification": {"semantic_verdict": "uncertain", "output_policy": "UNCERTAIN", "confidence": 0.9966},
+            "intent_analysis": {"intent_corroborated": False, "is_routine_without_phishing_intent": True},
+            "model_metadata": {"model_status": "loaded", "model_id": "stub"},
+        }
+
+        # Case 1: Unauthenticated forged From (DKIM none, DMARC not_checked) -> brand spoofing NOT suppressed
+        auth_unverified = {
+            "spf": {"independent_result": "not_checked"},
+            "dkim": {"overall_result": "none", "signatures": []},
+            "dmarc": {"result": "not_checked"},
+            "spoofing_detected": False,
+        }
+        with patch("dashboard_pipeline.verify_authentication", return_value=auth_unverified), \
+             patch("dashboard_pipeline.analyze_email_text", return_value=uncertain_ai):
+            res_forged = run_forensic_pipeline(eml, allow_live_dns=False)
+        u_forged = res_forged["url_result"]["results"][0]
+        self.assertIn("BRAND_SPOOFING_IN_SUBDOMAIN", [i["id"] for i in u_forged["indicators"]])
+        self.assertEqual(u_forged["domain_info"]["sender_authentication_status"], "unauthenticated_claim")
+        self.assertGreater(res_forged["risk_report"]["pillar_scores"]["url_threats"]["score"], 5)
+
+        # Case 2: Unrelated DKIM signer -> brand spoofing NOT suppressed
+        auth_unrelated = {
+            "spf": {"independent_result": "not_checked"},
+            "dkim": {"overall_result": "pass", "signatures": [{"domain": "evil-esp.example", "result": "pass"}]},
+            "dmarc": {"result": "indeterminate", "alignment": {"dkim": {"result": "fail"}}},
+            "spoofing_detected": False,
+        }
+        with patch("dashboard_pipeline.verify_authentication", return_value=auth_unrelated), \
+             patch("dashboard_pipeline.analyze_email_text", return_value=uncertain_ai):
+            res_unrel = run_forensic_pipeline(eml, allow_live_dns=False)
+        self.assertIn("BRAND_SPOOFING_IN_SUBDOMAIN", [i["id"] for i in res_unrel["url_result"]["results"][0]["indicators"]])
+
+        # Case 3: Verified aligned DKIM + DMARC pass -> Stock SIP campaign link stays low risk (<= 5 / 0 mitigated)
+        auth_aligned = {
+            "spf": {"independent_result": "not_checked"},
+            "dkim": {"overall_result": "pass", "signatures": [{"domain": "mailcontent.icicidirect.com", "result": "pass"}]},
+            "dmarc": {"result": "pass", "domain_checked": "mailcontent.icicidirect.com", "alignment": {"dkim": {"result": "pass", "dkim_d_domain": "mailcontent.icicidirect.com"}}},
+            "spoofing_detected": False,
+        }
+        with patch("dashboard_pipeline.verify_authentication", return_value=auth_aligned), \
+             patch("dashboard_pipeline.analyze_email_text", return_value=uncertain_ai):
+            res_ok = run_forensic_pipeline(eml, allow_live_dns=False)
+        u_ok = res_ok["url_result"]["results"][0]
+        self.assertNotIn("BRAND_SPOOFING_IN_SUBDOMAIN", [i["id"] for i in u_ok["indicators"]])
+        self.assertEqual([i["id"] for i in u_ok["indicators"]], ["THIRD_PARTY_REDIRECT_DOMAIN"])
+        self.assertEqual(u_ok["domain_info"]["sender_authentication_status"], "authenticated_aligned")
+        self.assertEqual(res_ok["risk_report"]["risk_score"], 0)
+        self.assertEqual(res_ok["risk_report"]["scoring_metadata"]["synergy_bonus"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -634,6 +634,27 @@ class TestAIOutputPolicyAndFinancialFalsePositiveGuard(unittest.TestCase):
         self.assertTrue(rep_phish["intent_analysis"]["intent_corroborated"])
         self.assertEqual(rep_phish["risk_indication"], "high")
 
+    def test_stock_sip_and_equity_sip_notifications_downgraded_while_otp_lure_caught(self):
+        """Stage 5: Stock SIP / Equity SIP notifications emitting LABEL_1 downgrade to UNCERTAIN; OTP phishing stays HIGH."""
+        for snippet in (
+            "Subject: Stock SIP Order Alert\n\nYour Stock SIP order has been placed. Explore details on www.icicidirect.com.",
+            "Subject: Upcoming Equity SIP Instalment Reminder\n\nYour auto-debit mandate on NSE will execute per schedule.",
+        ):
+            with self.subTest(snippet=snippet[:45]):
+                rep = analyze_email_text(snippet, config={"custom_classifier": self._phish_stub(conf=0.9966)})
+                self.assertEqual(rep["raw_model_output"]["raw_label"], "LABEL_1")
+                self.assertEqual(rep["output_policy"], "UNCERTAIN")
+                self.assertEqual(rep["classification"]["semantic_verdict"], "uncertain")
+
+        phish_sip = (
+            "Subject: URGENT Stock SIP Order Blocked\n\n"
+            "Suspicious login detected. Verify your KYC and share your OTP immediately or your account will be frozen."
+        )
+        rep_phish = analyze_email_text(phish_sip, config={"custom_classifier": self._phish_stub(conf=0.9966)})
+        self.assertEqual(rep_phish["output_policy"], "PHISHING INDICATORS DETECTED")
+        self.assertTrue(rep_phish["intent_analysis"]["intent_corroborated"])
+        self.assertEqual(rep_phish["risk_indication"], "high")
+
 
 if __name__ == "__main__":
     unittest.main()

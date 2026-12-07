@@ -48,6 +48,7 @@ from src.dashboard_pipeline import (
     build_soc_header_html,
     build_threat_banner_html,
     extract_safe_email_preview,
+    get_local_build_ref,
     initialize_case_id_state,
     reset_case_id_to_auto,
     run_forensic_pipeline,
@@ -878,6 +879,7 @@ st.markdown(
         active_filename=st.session_state.get("active_artifact_filename"),
         live_dns=bool(st.session_state["allow_live_dns"]),
         model_download=bool(st.session_state["allow_model_download"]),
+        build_ref=get_local_build_ref(PROJECT_ROOT),
     ),
     unsafe_allow_html=True,
 )

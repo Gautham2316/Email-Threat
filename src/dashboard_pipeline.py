@@ -540,9 +540,14 @@ def run_forensic_pipeline(
             meta_hdr = parsed_email.get("email_metadata") or {}
             _, from_email_hdr = _parse_addr_hdr(str(meta_hdr.get("from") or ""))
             sender_dom_ctx = from_email_hdr.rsplit("@", 1)[1].strip().lower() if "@" in from_email_hdr else None
+            url_context: dict[str, Any] = {}
+            if sender_dom_ctx:
+                url_context["sender_domain"] = sender_dom_ctx
+            if isinstance(auth_result, dict):
+                url_context["auth_result"] = auth_result
             url_result = analyze_urls(
                 parsed_email.get("urls", []),
-                context={"sender_domain": sender_dom_ctx} if sender_dom_ctx else None,
+                context=url_context or None,
             )
             modules_executed.append("url_analyzer")
             if url_result.get("warnings"):
@@ -1458,11 +1463,50 @@ def reset_case_id_to_auto(
     return sync_case_id_for_artifact(session_state, artifact_bytes, timestamp=timestamp)
 
 
+def get_local_build_ref(repo_root: str | None = None) -> str | None:
+    """
+    Read the active local Git branch and short commit SHA strictly from local .git files
+    (zero subprocesses, zero network calls) for deployment parity diagnostics.
+    """
+    try:
+        base = repo_root or os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        head_path = os.path.join(base, ".git", "HEAD")
+        if not os.path.isfile(head_path):
+            return None
+        with open(head_path, encoding="utf-8") as fh:
+            head_val = fh.read().strip()
+        if head_val.startswith("ref: "):
+            rel_ref = head_val[5:].strip()
+            branch_name = rel_ref.removeprefix("refs/heads/")
+            ref_path = os.path.join(base, ".git", *rel_ref.split("/"))
+            if os.path.isfile(ref_path):
+                with open(ref_path, encoding="utf-8") as rfh:
+                    sha = rfh.read().strip()[:7]
+                if sha:
+                    return f"{branch_name}@{sha}"
+            packed_path = os.path.join(base, ".git", "packed-refs")
+            if os.path.isfile(packed_path):
+                with open(packed_path, encoding="utf-8") as pfh:
+                    for line in pfh:
+                        line_s = line.strip()
+                        if line_s and not line_s.startswith("#") and not line_s.startswith("^"):
+                            parts = line_s.split()
+                            if len(parts) >= 2 and parts[1] == rel_ref:
+                                return f"{branch_name}@{parts[0][:7]}"
+            return branch_name
+        if len(head_val) >= 7:
+            return head_val[:7]
+    except OSError:
+        return None
+    return None
+
+
 def build_soc_header_html(
     case_id: Any,
     active_filename: Any = None,
     live_dns: bool = False,
     model_download: bool = False,
+    build_ref: Any = None,
 ) -> str:
     """Render compact enterprise dark-SOC top header with strict HTML escaping."""
     safe_case = html.escape(str(case_id or "CASE-UNASSIGNED"), quote=True)
@@ -1471,6 +1515,10 @@ def build_soc_header_html(
     dns_cls = "soc-pill soc-pill-amber" if live_dns else "soc-pill soc-pill-neutral"
     hf_badge = "HF WEIGHTS: DOWNLOAD ON" if model_download else "HF WEIGHTS: CACHE ONLY"
     hf_cls = "soc-pill soc-pill-amber" if model_download else "soc-pill soc-pill-neutral"
+    rev_pill = ""
+    if build_ref:
+        safe_rev = html.escape(str(build_ref), quote=True)
+        rev_pill = f'\n    <span class="soc-pill soc-pill-neutral">BUILD: {safe_rev}</span>'
     return (
         '<div class="soc-header">\n'
         '  <div class="soc-header-left">\n'
@@ -1481,7 +1529,7 @@ def build_soc_header_html(
         f'    <span class="soc-pill soc-pill-blue">CASE: {safe_case}</span>\n'
         f'    <span class="soc-pill soc-pill-neutral">ARTIFACT: {safe_file}</span>\n'
         f'    <span class="{dns_cls}">{dns_badge}</span>\n'
-        f'    <span class="{hf_cls}">{hf_badge}</span>\n'
+        f'    <span class="{hf_cls}">{hf_badge}</span>{rev_pill}\n'
         '  </div>\n'
         '</div>'
     )
