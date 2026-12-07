@@ -31,6 +31,7 @@ VERSION: 1.0.0
 from __future__ import annotations
 
 import html
+import math
 import re
 import threading
 from typing import Any, Callable, Optional
@@ -87,15 +88,83 @@ POLICY_PHISHING_DETECTED: str = "PHISHING INDICATORS DETECTED"
 POLICY_NO_STRONG_PHISHING: str = "NO STRONG PHISHING INDICATORS DETECTED"
 POLICY_UNCERTAIN: str = "UNCERTAIN"
 POLICY_MODEL_UNAVAILABLE: str = "MODEL UNAVAILABLE"
+POLICY_MODEL_ERROR: str = "MODEL ERROR"
 POLICY_UNSUPPORTED_LABELS: str = "UNSUPPORTED MODEL LABELS"
+POLICY_MODEL_OUTPUT_INVALID: str = "MODEL OUTPUT INVALID"
 
 MODEL_STATUS_LOADED: str = "loaded"
 MODEL_STATUS_UNAVAILABLE: str = "unavailable"
 MODEL_STATUS_ERROR: str = "error"
 MODEL_STATUS_NOT_RUN: str = "not_run"
 
+
+def format_model_status_label(model_status: Any) -> str:
+    """Format raw model status into explicit MODEL LOADED / MODEL UNAVAILABLE / MODEL ERROR labels."""
+    norm = str(model_status or "").strip().lower()
+    if norm == MODEL_STATUS_LOADED:
+        return "MODEL LOADED"
+    if norm == MODEL_STATUS_ERROR:
+        return POLICY_MODEL_ERROR
+    if norm == MODEL_STATUS_NOT_RUN:
+        return "MODEL NOT RUN"
+    return POLICY_MODEL_UNAVAILABLE
+
+
+def derive_detailed_model_status(ai_data: Any) -> str:
+    """
+    Distinguish detailed AI execution and output states:
+      - MODEL LOADED
+      - MODEL NOT CACHED / UNAVAILABLE IN OFFLINE MODE (MODEL DOWNLOAD DISABLED)
+      - MODEL UNAVAILABLE
+      - MODEL LOAD ERROR
+      - MODEL INFERENCE ERROR
+      - MODEL OUTPUT INVALID
+      - MODEL OUTPUT UNCERTAIN
+      - MODEL NOT RUN
+    """
+    if not isinstance(ai_data, dict):
+        return POLICY_MODEL_UNAVAILABLE
+
+    meta = ai_data.get("model_metadata") if isinstance(ai_data.get("model_metadata"), dict) else {}
+    cls_info = ai_data.get("classification") if isinstance(ai_data.get("classification"), dict) else {}
+    raw_status = str(
+        meta.get("model_status")
+        or ai_data.get("model_status")
+        or ai_data.get("analysis_status")
+        or "unavailable"
+    ).strip().lower()
+    failure_stage = str(meta.get("failure_stage") or "").strip().lower()
+    err_reason = str(meta.get("error_reason") or "").lower()
+    local_only = bool(meta.get("local_files_only", True))
+    output_policy = str(cls_info.get("output_policy") or ai_data.get("output_policy") or "").strip().upper()
+    interp_status = str(cls_info.get("interpretation_status") or "").strip().lower()
+    semantic_verdict = str(cls_info.get("semantic_verdict") or ai_data.get("verdict") or "").strip().lower()
+
+    if raw_status == MODEL_STATUS_NOT_RUN or ai_data.get("analysis_status") == STATUS_EMPTY_INPUT:
+        return "MODEL NOT RUN"
+    if raw_status == MODEL_STATUS_ERROR or ai_data.get("analysis_status") == STATUS_ERROR:
+        if failure_stage == "model_load" or "error loading model" in err_reason:
+            return "MODEL LOAD ERROR"
+        return "MODEL INFERENCE ERROR"
+    if raw_status == MODEL_STATUS_UNAVAILABLE or ai_data.get("analysis_status") == STATUS_UNAVAILABLE:
+        if local_only and failure_stage != "dependencies":
+            return "MODEL NOT CACHED / UNAVAILABLE IN OFFLINE MODE (MODEL DOWNLOAD DISABLED)"
+        return POLICY_MODEL_UNAVAILABLE
+    if (
+        output_policy in (POLICY_MODEL_OUTPUT_INVALID, POLICY_UNSUPPORTED_LABELS)
+        or interp_status in ("invalid_output", INTERP_UNVERIFIED)
+    ):
+        return POLICY_MODEL_OUTPUT_INVALID
+    if output_policy == POLICY_UNCERTAIN or semantic_verdict == VERDICT_UNCERTAIN:
+        return "MODEL OUTPUT UNCERTAIN"
+    if raw_status == MODEL_STATUS_LOADED:
+        return "MODEL LOADED"
+    return POLICY_MODEL_UNAVAILABLE
+
+
 INTERP_VERIFIED: str = "verified_label_mapping"
 INTERP_UNVERIFIED: str = "unverified_label_mapping"
+INTERP_INVALID_OUTPUT: str = "invalid_output"
 INTERP_MODEL_UNAVAILABLE: str = "model_unavailable"
 INTERP_INFERENCE_ERROR: str = "inference_error"
 INTERP_EMPTY_INPUT: str = "empty_input"
@@ -687,6 +756,7 @@ def analyze_email_text(
     raw_output: Optional[dict[str, Any]] = None
     model_status: str = MODEL_STATUS_NOT_RUN
     model_error: Optional[str] = None
+    failure_stage: Optional[str] = None
     is_truncated = False
 
     # Check for custom/mock classifier (enables offline testing without downloading weights)
@@ -696,21 +766,33 @@ def analyze_email_text(
         try:
             raw_output = custom_classifier(combined_text)
             model_status = MODEL_STATUS_LOADED
-            is_truncated = bool(raw_output.get("is_truncated", False))
+            is_truncated = bool(raw_output.get("is_truncated", False)) if isinstance(raw_output, dict) else False
         except Exception as exc:
             model_status = MODEL_STATUS_ERROR
+            failure_stage = "inference"
             model_error = f"Custom classifier failed during execution: {exc}"
             warnings.append(model_error)
     else:
         # Check custom model loader or standard loading
         loader_fn = config.get("model_loader", load_model_and_tokenizer)
-        tok, mod, model_status, model_error = loader_fn(
-            model_id=model_id,
-            device=device,
-            local_files_only=local_files_only,
-        )
+        try:
+            tok, mod, model_status, model_error = loader_fn(
+                model_id=model_id,
+                device=device,
+                local_files_only=local_files_only,
+            )
+        except Exception as exc:
+            tok, mod = None, None
+            model_status = MODEL_STATUS_ERROR
+            failure_stage = "model_load"
+            model_error = f"Unexpected error loading model '{model_id}': {exc}"
 
         if model_status != MODEL_STATUS_LOADED or tok is None or mod is None:
+            if model_status == MODEL_STATUS_ERROR:
+                failure_stage = failure_stage or "model_load"
+            elif model_status == MODEL_STATUS_UNAVAILABLE:
+                err_low = str(model_error or "").lower()
+                failure_stage = "dependencies" if "missing optional dependency" in err_low else ("cache_miss" if local_files_only else "network_unavailable")
             warnings.append(
                 model_error or "AI classifier model or dependencies are unavailable. AI inference skipped."
             )
@@ -723,18 +805,34 @@ def analyze_email_text(
                     max_length=max_length,
                     device=device,
                 )
-                is_truncated = raw_output["is_truncated"]
+                is_truncated = bool(raw_output.get("is_truncated", False)) if isinstance(raw_output, dict) else False
             except Exception as exc:
                 model_status = MODEL_STATUS_ERROR
+                failure_stage = "inference"
                 model_error = f"Inference forward pass failed: {exc}"
                 warnings.append(model_error)
 
-    # 4. Handle Unavailable or Failed Model Gracefully
+    # 4. Handle Unavailable or Failed Model Gracefully (distinguish error vs cache/dependency unavailability)
     if model_status != MODEL_STATUS_LOADED or raw_output is None:
-        return {
+        is_error_status = (model_status == MODEL_STATUS_ERROR)
+        policy_val = POLICY_MODEL_ERROR if is_error_status else POLICY_MODEL_UNAVAILABLE
+        interp_val = INTERP_INFERENCE_ERROR if is_error_status else INTERP_MODEL_UNAVAILABLE
+        analysis_val = STATUS_ERROR if is_error_status else STATUS_UNAVAILABLE
+        cal_note = (
+            "AI model loading or inference encountered a runtime error. No AI classification was assigned."
+            if is_error_status
+            else (
+                "AI model weights are not cached locally (automatic Hugging Face downloads remain disabled by default; "
+                "enable explicit session opt-in to download weights). No AI classification was assigned."
+                if local_files_only
+                else "AI model was unavailable. No AI inference was performed."
+            )
+        )
+        err_result = {
             "model_metadata": {
                 "model_id": model_id,
                 "model_status": model_status,
+                "failure_stage": failure_stage,
                 "architecture": "DistilBertForSequenceClassification",
                 "max_length": max_length,
                 "is_truncated": False,
@@ -747,27 +845,83 @@ def analyze_email_text(
             "raw_model_output": None,
             "classification": {
                 "semantic_verdict": VERDICT_UNKNOWN,
-                "output_policy": POLICY_MODEL_UNAVAILABLE,
+                "output_policy": policy_val,
                 "confidence": None,
-                "interpretation_status": INTERP_MODEL_UNAVAILABLE if model_status == MODEL_STATUS_UNAVAILABLE else INTERP_INFERENCE_ERROR,
+                "interpretation_status": interp_val,
                 "mapping_evidence": None,
             },
-            "output_policy": POLICY_MODEL_UNAVAILABLE,
+            "output_policy": policy_val,
             "intent_analysis": assess_textual_phishing_intent(subject, body),
             "risk_indication": "inconclusive",
             "confidence_assessment": {
                 "model_confidence": None,
-                "calibrated_risk_note": "AI model was unavailable. No AI inference was performed.",
+                "calibrated_risk_note": cal_note,
             },
             "warnings": warnings,
             "limitations": list(FORENSIC_LIMITATIONS),
-            "analysis_status": STATUS_UNAVAILABLE if model_status == MODEL_STATUS_UNAVAILABLE else STATUS_ERROR,
+            "analysis_status": analysis_val,
         }
+        err_result["model_metadata"]["status_detail"] = derive_detailed_model_status(err_result)
+        return err_result
 
-    # 5. Interpret Model Output and Separate Raw from Semantic Verdict
-    pred_idx = raw_output["predicted_index"]
-    raw_label = raw_output["raw_label"]
-    confidence = raw_output["confidence"]
+    # 5. Validate and Interpret Model Output
+    raw_valid = isinstance(raw_output, dict)
+    pred_idx = raw_output.get("predicted_index") if raw_valid else None
+    raw_label = raw_output.get("raw_label") if raw_valid else None
+    conf_val = raw_output.get("confidence") if raw_valid else None
+    conf_ok = (
+        isinstance(conf_val, (int, float))
+        and not isinstance(conf_val, bool)
+        and math.isfinite(float(conf_val))
+        and 0.0 <= float(conf_val) <= 1.0
+    )
+    if (
+        not raw_valid
+        or isinstance(pred_idx, bool)
+        or not isinstance(pred_idx, int)
+        or not isinstance(raw_label, str)
+        or not raw_label.strip()
+        or not conf_ok
+    ):
+        warnings.append("Model returned malformed or invalid prediction payload; output treated as MODEL OUTPUT INVALID.")
+        invalid_res = {
+            "model_metadata": {
+                "model_id": model_id,
+                "model_status": MODEL_STATUS_LOADED,
+                "failure_stage": "invalid_output",
+                "architecture": "DistilBertForSequenceClassification",
+                "max_length": max_length,
+                "is_truncated": is_truncated,
+                "device": device or "cpu",
+                "local_files_only": local_files_only,
+                "download_authorized": not local_files_only,
+                "error_reason": "Malformed model output payload (missing label/index or invalid confidence).",
+            },
+            "text_extracted": text_extracted_meta,
+            "raw_model_output": raw_output if raw_valid else None,
+            "classification": {
+                "semantic_verdict": VERDICT_UNKNOWN,
+                "output_policy": POLICY_MODEL_OUTPUT_INVALID,
+                "confidence": None,
+                "interpretation_status": INTERP_INVALID_OUTPUT,
+                "intent_corroboration": "invalid_model_output",
+                "mapping_evidence": None,
+            },
+            "output_policy": POLICY_MODEL_OUTPUT_INVALID,
+            "intent_analysis": assess_textual_phishing_intent(subject, body),
+            "risk_indication": "inconclusive",
+            "confidence_assessment": {
+                "model_confidence": None,
+                "calibrated_risk_note": "Model returned invalid or out-of-range output values. No threat classification was assigned.",
+            },
+            "warnings": warnings,
+            "limitations": list(FORENSIC_LIMITATIONS),
+            "analysis_status": STATUS_SUCCESS,
+        }
+        invalid_res["model_metadata"]["status_detail"] = derive_detailed_model_status(invalid_res)
+        return invalid_res
+
+    confidence = float(conf_val)
 
     semantic_verdict, interp_status, mapping_evidence = interpret_model_label(
         raw_label=raw_label,
@@ -829,10 +983,11 @@ def analyze_email_text(
         output_policy = POLICY_UNCERTAIN
         risk_indication = "inconclusive"
 
-    return {
+    loaded_res = {
         "model_metadata": {
             "model_id": model_id,
             "model_status": MODEL_STATUS_LOADED,
+            "failure_stage": None,
             "architecture": "DistilBertForSequenceClassification",
             "max_length": max_length,
             "is_truncated": is_truncated,
@@ -870,3 +1025,5 @@ def analyze_email_text(
         "limitations": list(FORENSIC_LIMITATIONS),
         "analysis_status": STATUS_SUCCESS,
     }
+    loaded_res["model_metadata"]["status_detail"] = derive_detailed_model_status(loaded_res)
+    return loaded_res

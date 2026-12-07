@@ -31,7 +31,7 @@ from src.email_parser import parse_email_file, MAX_FILE_SIZE_BYTES
 from src.auth_verifier import verify_authentication
 from src.url_analyzer import analyze_urls, defang_url
 from src.routing_analyzer import analyze_email_routing
-from src.ai_text_analyzer import analyze_email_text
+from src.ai_text_analyzer import analyze_email_text, derive_detailed_model_status, format_model_status_label
 from src.bec_analyzer import BEC_ANALYZER_VERSION, analyze_bec_indicators
 from src.risk_scorer import calculate_email_risk
 
@@ -601,8 +601,22 @@ def run_forensic_pipeline(
         except Exception as exc:
             errors.append(f"AI text analyzer encountered an internal error: {exc}")
             ai_result = {
-                "classification": {"semantic_verdict": "error", "confidence": 0.0},
-                "model_metadata": {"model_status": "error", "model_id": "unavailable"},
+                "analysis_status": "error",
+                "output_policy": "MODEL ERROR",
+                "raw_model_output": None,
+                "classification": {
+                    "semantic_verdict": "unknown",
+                    "output_policy": "MODEL ERROR",
+                    "confidence": None,
+                    "interpretation_status": "inference_error",
+                },
+                "model_metadata": {
+                    "model_status": "error",
+                    "failure_stage": "inference",
+                    "status_detail": "MODEL INFERENCE ERROR",
+                    "model_id": "aamoshdahal/email-phishing-distilbert-finetuned",
+                    "error_reason": str(exc),
+                },
                 "warnings": [str(exc)],
             }
 
@@ -845,11 +859,15 @@ def build_dashboard_view_data(pipeline_res: dict[str, Any]) -> dict[str, Any]:
     model_meta = ai_data.get("model_metadata") or {}
     classification = ai_data.get("classification") or {}
     text_meta = ai_data.get("text_extracted") or {}
+    raw_ai_exec_status = str(model_meta.get("model_status") or ai_data.get("analysis_status") or "unavailable")
+    ai_status_label = format_model_status_label(raw_ai_exec_status)
+    ai_status_detail = str(model_meta.get("status_detail") or derive_detailed_model_status(ai_data))
     ai_rows = [
         {"Attribute": "Model Identifier", "Value": model_meta.get("model_id", "aamoshdahal/email-phishing-distilbert-finetuned")},
         {"Attribute": "Model Architecture", "Value": model_meta.get("architecture", "DistilBertForSequenceClassification")},
         {"Attribute": "Inference Device", "Value": str(model_meta.get("device", "unknown"))},
-        {"Attribute": "Execution Status", "Value": str(model_meta.get("model_status", "unknown"))},
+        {"Attribute": "Execution Status", "Value": f"{ai_status_label} ({raw_ai_exec_status})"},
+        {"Attribute": "Detailed Model State", "Value": ai_status_detail},
         {"Attribute": "Output Policy", "Value": str(classification.get("output_policy") or ai_data.get("output_policy") or "unknown")},
         {"Attribute": "Intent Corroboration", "Value": str(classification.get("intent_corroboration") or "not_evaluated")},
         {"Attribute": "Local Files Only", "Value": str(model_meta.get("local_files_only", True))},
@@ -898,6 +916,12 @@ def build_dashboard_view_data(pipeline_res: dict[str, Any]) -> dict[str, Any]:
             or (ai_data.get("analysis_status") if isinstance(ai_data, dict) else None)
             or "unknown"
         ),
+        "model_status_label": format_model_status_label(
+            ai_meta_view.get("model_status")
+            or (ai_data.get("analysis_status") if isinstance(ai_data, dict) else None)
+            or "unavailable"
+        ),
+        "detailed_model_status": derive_detailed_model_status(ai_data),
         "pillar_score": ai_pillar_row["Capped Score"],
         "pillar_max": ai_pillar_row["Budget Cap (Pts)"],
     }
@@ -988,6 +1012,7 @@ def build_url_reconciliation_summary(url_data: Any, risk_data: Any) -> dict[str,
         ledger_rows.append({
             "Ledger Indicator ID": ev_id or ind_key,
             "Module 3 Indicator ID": ind_key,
+            "Severity": str(ev.get("severity") or "none").upper(),
             "Occurrences": occ,
             "Mod. 3 Raw Pts": mod3_raw if mod3_raw is not None else "N/A",
             "Pillar Base Weight": base_pts,
@@ -1555,7 +1580,9 @@ def build_score_ai_comparison_html(
     else:
         conf_pct = "N/A"
     safe_conf = html.escape(conf_pct, quote=True)
-    safe_status = html.escape(str(ai_status or "unknown").upper(), quote=True)
+    raw_status_str = str(ai_status or "unavailable").strip()
+    norm_status = format_model_status_label(raw_status_str) if raw_status_str.lower() in ("loaded", "unavailable", "error", "not_run") else raw_status_str.upper()
+    safe_status = html.escape(f"{norm_status} ({raw_status_str.lower()})", quote=True)
     safe_ai_pts = html.escape(str(ai_pillar_score if ai_pillar_score is not None else 0), quote=True)
     safe_ai_max = html.escape(str(ai_max if ai_max is not None else 25), quote=True)
 

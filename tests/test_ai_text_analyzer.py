@@ -655,6 +655,86 @@ class TestAIOutputPolicyAndFinancialFalsePositiveGuard(unittest.TestCase):
         self.assertTrue(rep_phish["intent_analysis"]["intent_corroborated"])
         self.assertEqual(rep_phish["risk_indication"], "high")
 
+    def test_stage5_3_model_loaded_unavailable_and_error_states_strictly_distinguished(self):
+        """Stage 5.3: Distinguish MODEL LOADED, MODEL UNAVAILABLE (missing cache), and MODEL ERROR cleanly."""
+        from ai_text_analyzer import POLICY_MODEL_ERROR, format_model_status_label
+
+        self.assertEqual(format_model_status_label("loaded"), "MODEL LOADED")
+        self.assertEqual(format_model_status_label("unavailable"), "MODEL UNAVAILABLE")
+        self.assertEqual(format_model_status_label("error"), "MODEL ERROR")
+
+        # 1. Missing local cache under cache-only default -> MODEL UNAVAILABLE (never auto-download or benign)
+        rep_unavail = analyze_email_text(
+            "Subject: Routine Statement\n\nStatement ready.",
+            config={
+                "local_files_only": True,
+                "model_loader": lambda **kw: (None, None, MODEL_STATUS_UNAVAILABLE, "Missing local cache"),
+            },
+        )
+        self.assertEqual(rep_unavail["analysis_status"], "unavailable")
+        self.assertEqual(rep_unavail["model_metadata"]["model_status"], MODEL_STATUS_UNAVAILABLE)
+        self.assertTrue(rep_unavail["model_metadata"]["local_files_only"])
+        self.assertFalse(rep_unavail["model_metadata"]["download_authorized"])
+        self.assertEqual(rep_unavail["output_policy"], "MODEL UNAVAILABLE")
+        self.assertEqual(rep_unavail["classification"]["semantic_verdict"], "unknown")
+        self.assertIsNone(rep_unavail["classification"]["confidence"])
+        self.assertIn("disabled by default", rep_unavail["confidence_assessment"]["calibrated_risk_note"])
+
+        # 2. Loading/inference runtime error -> MODEL ERROR (distinct from MODEL UNAVAILABLE)
+        rep_err = analyze_email_text(
+            "Subject: Routine Statement\n\nStatement ready.",
+            config={"model_loader": lambda **kw: (None, None, MODEL_STATUS_ERROR, "CUDA OOM / weight parse error")},
+        )
+        self.assertEqual(rep_err["analysis_status"], "error")
+        self.assertEqual(rep_err["model_metadata"]["model_status"], MODEL_STATUS_ERROR)
+        self.assertEqual(rep_err["output_policy"], POLICY_MODEL_ERROR)
+        self.assertEqual(rep_err["classification"]["output_policy"], "MODEL ERROR")
+        self.assertEqual(rep_err["classification"]["semantic_verdict"], "unknown")
+        self.assertIsNone(rep_err["classification"]["confidence"])
+
+        # 3. Successful load + uncertain prediction preserves raw_model_output and loaded status
+        rep_unc = analyze_email_text(
+            "Subject: Stock SIP\n\nYour Stock SIP order has been placed.",
+            config={"custom_classifier": self._phish_stub(conf=0.9968)},
+        )
+        self.assertEqual(rep_unc["model_metadata"]["model_status"], MODEL_STATUS_LOADED)
+        self.assertEqual(rep_unc["raw_model_output"]["raw_label"], "LABEL_1")
+        self.assertEqual(rep_unc["output_policy"], "UNCERTAIN")
+        self.assertEqual(rep_unc["model_metadata"]["status_detail"], "MODEL OUTPUT UNCERTAIN")
+
+        # 4. Offline missing cache status_detail explains offline cache-only + download disabled
+        self.assertIn("MODEL NOT CACHED / UNAVAILABLE IN OFFLINE MODE", rep_unavail["model_metadata"]["status_detail"])
+        self.assertIn("MODEL DOWNLOAD DISABLED", rep_unavail["model_metadata"]["status_detail"])
+
+        # 5. Distinguish MODEL LOAD ERROR vs MODEL INFERENCE ERROR vs MODEL OUTPUT INVALID
+        self.assertEqual(rep_err["model_metadata"]["status_detail"], "MODEL LOAD ERROR")
+
+        def _failing_classifier(_text):
+            raise RuntimeError("forward pass tensor mismatch")
+
+        rep_inf_err = analyze_email_text(
+            "Subject: Routine Statement\n\nStatement ready.",
+            config={"custom_classifier": _failing_classifier},
+        )
+        self.assertEqual(rep_inf_err["output_policy"], POLICY_MODEL_ERROR)
+        self.assertEqual(rep_inf_err["model_metadata"]["failure_stage"], "inference")
+        self.assertEqual(rep_inf_err["model_metadata"]["status_detail"], "MODEL INFERENCE ERROR")
+
+        for bad_out in (
+            {"predicted_index": 0, "raw_label": "", "confidence": 0.9},
+            {"predicted_index": 1, "raw_label": "LABEL_1", "confidence": float("nan")},
+            {"predicted_index": "bad", "raw_label": "LABEL_1", "confidence": 0.95},
+        ):
+            with self.subTest(bad_out=bad_out):
+                rep_bad = analyze_email_text(
+                    "Subject: Test\n\nBody text.",
+                    config={"custom_classifier": lambda _t, o=bad_out: o},
+                )
+                self.assertEqual(rep_bad["output_policy"], "MODEL OUTPUT INVALID")
+                self.assertEqual(rep_bad["classification"]["semantic_verdict"], "unknown")
+                self.assertIsNone(rep_bad["classification"]["confidence"])
+                self.assertEqual(rep_bad["model_metadata"]["status_detail"], "MODEL OUTPUT INVALID")
+
 
 if __name__ == "__main__":
     unittest.main()

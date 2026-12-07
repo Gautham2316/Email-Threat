@@ -740,10 +740,10 @@ Provides a lightweight, local-first hybrid Streamlit web application (`app.py`) 
 5. **Interactive Forensic Tabs (8 Views)**:
    - **Authentication & Identity**: DNS authorization status, honest SPF `not_checked` context, DKIM cryptographic results, and DMARC alignment.
    - **Business Email Compromise (BEC)**: Independent behavioral risk level, escalation recommendation, detected patterns, triggered rules with bounded explanations, corroborated evidence groups, domain-only identity observations, behavioral modifiers, masked PII (`[redacted]@domain`), HTML-escaped rendering, and non-additive disclosure.
-   - **URL Threat Analysis**: Defanged URL table (`original_url`), hostname extraction, `threat_intel` (`not_checked`), and lexical threat indicators.
+   - **URL Threat Analysis**: Defanged URL table (`original_url`), hostname extraction, `threat_intel` (`not_checked`), context-aware double-encoding / first-party portal / passive CDN length heuristics, cryptographically authenticated third-party redirect alignment (Stage 5.1 — never trusted from visible `From` headers alone), and lexical threat indicators.
    - **Attachment Forensics**: Metadata-only attachment table (filename, sanitized name, extension, MIME type, size, SHA-256, dangerous/double extension, MIME mismatch, decoding defects) with explicit non-execution and non-AV caveats.
    - **Email Routing & IP Trace**: Hop-by-hop transmission trace, trust boundaries, extracted IP classifications, and `unique_ips` offline GeoIP status.
-   - **AI Phishing Classification**: DistilBERT intent verdict (evaluating Subject + body/HTML), model architecture telemetry (`device`, `local_files_only`), and epistemic confidence caveats.
+   - **AI Phishing Classification**: DistilBERT intent verdict (evaluating Subject + body/HTML), explicit model execution/output state taxonomy (`MODEL LOADED`, `MODEL NOT CACHED / UNAVAILABLE IN OFFLINE MODE (MODEL DOWNLOAD DISABLED)`, `MODEL LOAD ERROR`, `MODEL INFERENCE ERROR`, `MODEL OUTPUT INVALID`, `MODEL OUTPUT UNCERTAIN`), telemetry (`device`, `local_files_only`), and epistemic confidence caveats.
    - **Evidence Ledger & Audit Trail**: Scored indicator breakdown with dual-pathway mathematical audit trail.
    - **Recommendations & Limitations**: Actionable incident response playbooks and missing evidence (`field` / `reason`).
 6. **PDF Report Export**: One-click generation and instant download of verified `%PDF-` forensic investigation reports (`bec_data` included automatically when exported from the dashboard).
@@ -762,7 +762,7 @@ The application launches locally at `http://localhost:8501`. For completely offl
 
 ### Running the Full Test Suite & Verification Script
 
-To execute all `455` offline-isolated tests across Modules 1–8 and Phase 4B BEC:
+To execute all `492` offline-isolated tests across Modules 1–8 and Phase 4B BEC:
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests

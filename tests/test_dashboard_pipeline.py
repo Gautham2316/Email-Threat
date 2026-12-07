@@ -1055,6 +1055,65 @@ class TestBalancedLegitimateAndMaliciousCorpus(unittest.TestCase):
         self.assertEqual(res_ok["risk_report"]["risk_score"], 0)
         self.assertEqual(res_ok["risk_report"]["scoring_metadata"]["synergy_bonus"], 0)
 
+    def test_stage5_3_icici_stock_sip_shape_offline_and_opt_in_scores_consistently(self):
+        """Stage 5.3: Stock SIP email with nested query route, long CDN font, and First-Party login scores <=5 offline and 0 authenticated."""
+        html_body = (
+            '<html><head>'
+            '<link href="https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@0,100..900;1,100..900&amp;family=Mulish:ital,wght@0,200..1000;1,200..1000&amp;display=swap" rel="stylesheet" />'
+            '</head><body>'
+            '<p>Dear Customer, As per the Stock SIP request(s) placed by you in your ICICI Direct Account, the Buy order(s) on NSE will be placed.</p>'
+            '<p>View <a href="https://secure.icicidirect.com/Customer/login?urlpara=trading%252fequity%252fsepexisting">Existing Stock SIP</a>.</p>'
+            '<p><a href="https://icicidirectsuper.onelink.me/t0c6/nogfm536">ICICI Direct</a> '
+            '<a href="https://www.icicidirect.com/services/customer-care">Care</a> '
+            '<a href="https://mailcontent.icicidirect.com/mailcontent/disclaimer.pdf">Disclaimer</a></p>'
+            '</body></html>'
+        )
+        eml = self._build_eml(
+            "service@icicidirect.com",
+            "Upcoming Stock SIP Order Placement",
+            "As per the Stock SIP request placed, view Existing Stock SIP.",
+            html_body=html_body,
+            return_path="service@icicidirect.com",
+        )
+        unavail_ai = {
+            "analysis_status": "unavailable",
+            "output_policy": "MODEL UNAVAILABLE",
+            "raw_model_output": None,
+            "classification": {
+                "semantic_verdict": "unknown",
+                "output_policy": "MODEL UNAVAILABLE",
+                "confidence": None,
+                "interpretation_status": "model_unavailable",
+            },
+            "model_metadata": {"model_status": "unavailable", "model_id": "aamoshdahal/email-phishing-distilbert-finetuned", "local_files_only": True},
+        }
+        with patch("dashboard_pipeline.analyze_email_text", return_value=unavail_ai):
+            res_offline = run_forensic_pipeline(eml, allow_live_dns=False, allow_model_download=False)
+
+        self.assertEqual(res_offline["risk_report"]["pillar_scores"]["url_threats"]["score"], 5)
+        self.assertEqual(res_offline["risk_report"]["risk_score"], 5)
+        self.assertEqual(res_offline["risk_report"]["risk_level"], "none")
+        view_offline = build_dashboard_view_data(res_offline)
+        self.assertEqual(view_offline["ai_summary"]["model_status_label"], "MODEL UNAVAILABLE")
+        self.assertEqual(view_offline["url_reconciliation"]["capped_pillar_score"], 5)
+
+        auth_verified = {
+            "spf": {"independent_result": "not_checked"},
+            "dkim": {"overall_result": "pass", "signatures": [{"domain": "icicidirect.com", "result": "pass"}]},
+            "dmarc": {"result": "pass", "domain_checked": "icicidirect.com", "alignment": {"dkim": {"result": "pass", "dkim_d_domain": "icicidirect.com"}}},
+            "spoofing_detected": False,
+        }
+        with patch("dashboard_pipeline.verify_authentication", return_value=auth_verified), \
+             patch("src.ai_text_analyzer.load_model_and_tokenizer", return_value=("tok", "mod", "loaded", None)), \
+             patch("src.ai_text_analyzer.run_model_inference", return_value={
+                 "predicted_index": 1, "raw_label": "LABEL_1", "confidence": 0.9968,
+                 "probabilities": {"LABEL_0": 0.0032, "LABEL_1": 0.9968}, "is_truncated": False, "token_count": 35,
+             }):
+            res_optin = run_forensic_pipeline(eml, allow_live_dns=True, allow_model_download=True)
+        self.assertEqual(res_optin["risk_report"]["pillar_scores"]["url_threats"]["score"], 5)
+        self.assertEqual(res_optin["risk_report"]["risk_score"], 0)
+        self.assertEqual(build_dashboard_view_data(res_optin)["ai_summary"]["model_status_label"], "MODEL LOADED")
+
 
 if __name__ == "__main__":
     unittest.main()

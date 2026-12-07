@@ -2846,6 +2846,66 @@ class TestReportGeneratorAttachmentSection(unittest.TestCase):
         self.assertIn("synergy bonus 10", text)
         self.assertIn("matches final score exactly.", text)
 
+    def test_pdf_and_dashboard_consistent_double_encoding_medium_no_medi_and_ai_statuses(self):
+        """Stage 5.3: Dashboard/Risk/PDF share MEDIUM (never MEDI) for DOUBLE_PERCENT_ENCODING and matching AI statuses."""
+        from dashboard_pipeline import build_dashboard_view_data, build_score_ai_comparison_html
+
+        email_data = {
+            "email_metadata": {"subject": "Test", "from": "Sender <s@evil.example>", "to": ["u@corp.example"]},
+            "file_metadata": {"filename": "double_pct.eml", "size_bytes": 420},
+            "body": {"plain_text": "Open https://evil.example/portal/%252e%252e/home"},
+            "attachments": [],
+        }
+        url_res = analyze_urls(["https://evil.example/portal/%252e%252e/home"])
+        ai_err = {
+            "analysis_status": "error",
+            "output_policy": "MODEL ERROR",
+            "raw_model_output": None,
+            "classification": {
+                "semantic_verdict": "unknown",
+                "output_policy": "MODEL ERROR",
+                "confidence": None,
+                "interpretation_status": "inference_error",
+            },
+            "model_metadata": {"model_status": "error", "model_id": "test-model"},
+        }
+        risk_data = calculate_email_risk(parsed_email=email_data, url_result=url_res, ai_result=ai_err)
+        pipe_like = {
+            "parsed_email": email_data,
+            "auth_result": {},
+            "url_result": url_res,
+            "routing_result": {},
+            "ai_result": ai_err,
+            "bec_analysis": {},
+            "risk_report": risk_data,
+        }
+        view = build_dashboard_view_data(pipe_like)
+        self.assertEqual(view["url_reconciliation"]["ledger_rows"][0]["Severity"], "MEDIUM")
+        self.assertEqual(view["url_reconciliation"]["ledger_rows"][0]["Mod. 3 Raw Pts"], 15)
+        self.assertEqual(view["url_reconciliation"]["ledger_rows"][0]["Ledger Contrib"], 15)
+        self.assertEqual(view["ai_summary"]["model_status_label"], "MODEL ERROR")
+        card_html = build_score_ai_comparison_html(
+            score=risk_data["risk_score"],
+            level=risk_data["risk_level"],
+            ai_verdict=view["ai_summary"]["verdict"],
+            ai_confidence=view["ai_summary"]["confidence"],
+            ai_status=view["ai_summary"]["model_status"],
+            ai_pillar_score=view["ai_summary"]["pillar_score"],
+            ai_max=view["ai_summary"]["pillar_max"],
+        )
+        self.assertIn("MODEL ERROR", card_html)
+
+        pdf_path = os.path.join(self.temp_dir.name, "stage5_3_consistency.pdf")
+        generate_forensic_pdf(
+            email_data=email_data, url_data=url_res, ai_data=ai_err, risk_data=risk_data, output_path=pdf_path, case_id="STAGE53-01"
+        )
+        txt = self._extract_pdf_text_streams(pdf_path)
+        self.assertIn("0 High-severity, 1 Medium-severity, 0 Low-severity", txt)
+        self.assertIn("MEDIUM", txt)
+        self.assertNotIn("MEDI ", txt)
+        self.assertIn("MODEL ERROR", txt)
+        self.assertIn("MODEL INFERENCE ERROR", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -841,13 +841,13 @@ with st.sidebar:
     ai_meta_sidebar = (curr_res.get("ai_result") or {}).get("model_metadata", {}) if isinstance(curr_res, dict) else {}
     ai_stat_sidebar = ai_meta_sidebar.get("model_status")
     if ai_stat_sidebar == "loaded":
-        ai_disp = "Local available (loaded)"
+        ai_disp = "MODEL LOADED (cached)"
     elif ai_stat_sidebar == "unavailable":
-        ai_disp = "Unavailable (not cached / deps missing)"
+        ai_disp = "MODEL UNAVAILABLE (not cached / opt-in OFF)"
     elif ai_stat_sidebar == "error":
-        ai_disp = "Error during inference"
+        ai_disp = "MODEL ERROR (inference failure)"
     elif ai_stat_sidebar == "not_run":
-        ai_disp = "Not run (empty input)"
+        ai_disp = "MODEL NOT RUN (empty input)"
     else:
         ai_disp = "Local cache only (pending run)"
 
@@ -956,39 +956,43 @@ if st.session_state["active_artifact_bytes"]:
             with tempfile.NamedTemporaryFile(suffix=".eml", delete=False) as tf:
                 tf.write(raw_b)
                 t_path = tf.name
+            preview = None
             try:
                 from src.email_parser import parse_email_file
 
                 quick_parsed = parse_email_file(t_path)
                 preview = extract_safe_email_preview(quick_parsed)
+            except Exception as exc:
+                st.error(f"Safe Pre-Analysis Preview Error: {exc}")
             finally:
                 if os.path.exists(t_path):
                     os.remove(t_path)
 
-            meta_c1, meta_c2, meta_c3 = st.columns(3)
-            with meta_c1:
-                st.text_input("Subject (Defanged)", value=preview["subject"], disabled=True)
-                st.text_input("Sender (From)", value=preview["from"], disabled=True)
-            with meta_c2:
-                recipients_str = ", ".join(preview["to"]) if preview["to"] else "(None)"
-                st.text_input("Recipient (To)", value=recipients_str, disabled=True)
-                st.text_input("Reply-To", value=preview.get("reply_to", "(Not specified)"), disabled=True)
-            with meta_c3:
-                st.text_input("Date", value=preview["date"], disabled=True)
-                st.text_input(
-                    "Message-ID | URLs",
-                    value=f"{preview['message_id'] or '(Missing)'} | {preview['url_count']} link(s)",
-                    disabled=True,
-                )
+            if preview is not None:
+                meta_c1, meta_c2, meta_c3 = st.columns(3)
+                with meta_c1:
+                    st.text_input("Subject (Defanged)", value=preview["subject"], disabled=True)
+                    st.text_input("Sender (From)", value=preview["from"], disabled=True)
+                with meta_c2:
+                    recipients_str = ", ".join(preview["to"]) if preview["to"] else "(None)"
+                    st.text_input("Recipient (To)", value=recipients_str, disabled=True)
+                    st.text_input("Reply-To", value=preview.get("reply_to", "(Not specified)"), disabled=True)
+                with meta_c3:
+                    st.text_input("Date", value=preview["date"], disabled=True)
+                    st.text_input(
+                        "Message-ID | URLs",
+                        value=f"{preview['message_id'] or '(Missing)'} | {preview['url_count']} link(s)",
+                        disabled=True,
+                    )
 
-            st.caption("Defanged Text Body Preview (HTML scripts stripped; active URLs neutralized):")
-            st.text_area(
-                "Body Excerpt",
-                value=preview["body_preview"],
-                height=105,
-                disabled=True,
-                label_visibility="collapsed",
-            )
+                st.caption("Defanged Text Body Preview (HTML scripts stripped; active URLs neutralized):")
+                st.text_area(
+                    "Body Excerpt",
+                    value=preview["body_preview"],
+                    height=105,
+                    disabled=True,
+                    label_visibility="collapsed",
+                )
 
         cta_col1, cta_col2 = st.columns([2, 1])
         with cta_col1:
@@ -1382,16 +1386,31 @@ if pipeline_res:
             with col_ai4:
                 st.metric("Analysis Status", str(ai_view_data.get("analysis_status", "unknown")).upper())
 
-            if model_meta.get("model_status") == "unavailable":
+            model_status_val = str(model_meta.get("model_status") or ai_view_data.get("analysis_status") or "unavailable").lower()
+            detailed_ai_state = ai_summary.get("detailed_model_status") or model_meta.get("status_detail") or model_status_val.upper()
+            if model_status_val == "unavailable":
                 st.error(
-                    f"AI Model Unavailable: {model_meta.get('error_reason') or 'Local model unavailable.'} "
-                    "AI intent classification was skipped without manufacturing a benign or phishing verdict."
+                    f"{detailed_ai_state}: {model_meta.get('error_reason') or 'Local model cache missing.'} "
+                    "Automatic Hugging Face downloads remain disabled by default (enable explicit sidebar opt-in if desired). "
+                    "No benign or phishing AI classification was assigned."
+                )
+            elif model_status_val == "error":
+                st.error(
+                    f"{detailed_ai_state}: {model_meta.get('error_reason') or 'Model loading or inference raised an error.'} "
+                    "No benign or phishing AI classification was assigned."
+                )
+            elif detailed_ai_state == "MODEL OUTPUT INVALID":
+                st.warning(
+                    "MODEL OUTPUT INVALID: Transformer returned malformed or unverified output labels; "
+                    "Pillar 3 awarded 0 threat points."
                 )
             elif str(classification.get("output_policy") or ai_view_data.get("output_policy") or "").upper() == "UNCERTAIN":
                 st.info(
-                    "AI Output Marked UNCERTAIN: Raw transformer label lacked corroborating credential/OTP/coercion "
+                    "MODEL OUTPUT UNCERTAIN (MODEL LOADED): Raw transformer label lacked corroborating credential/OTP/coercion "
                     "intent cues or confidence was below threshold; Pillar 3 awarded 0 threat points."
                 )
+            elif model_status_val == "loaded":
+                st.success("MODEL LOADED — Transformer classification executed on local/session weights.")
 
             if discrepancy.get("has_discrepancy"):
                 st.markdown(build_discrepancy_notice_html(discrepancy), unsafe_allow_html=True)
@@ -1608,6 +1627,9 @@ if pipeline_res:
                     )
                     with open(temp_pdf_path, "rb") as fh:
                         st.session_state["generated_pdf_bytes"] = fh.read()
+                except Exception as exc:
+                    st.session_state["generated_pdf_bytes"] = None
+                    st.error(f"PDF Investigation Report generation failed: {exc}")
                 finally:
                     if os.path.exists(temp_pdf_path):
                         os.remove(temp_pdf_path)

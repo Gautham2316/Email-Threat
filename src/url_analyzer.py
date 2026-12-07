@@ -507,6 +507,106 @@ def _sender_family_brands(sender_org_domain: str) -> set[str]:
     return matched
 
 
+_BENIGN_FIRST_PARTY_PORTAL_KEYWORDS: frozenset[str] = frozenset({
+    "login", "signin", "sign-in", "log-in", "account", "banking",
+    "payment", "billing", "invoice",
+})
+
+_DANGEROUS_DECODED_PAYLOAD_RE = re.compile(
+    r"(?:"
+    r"\x00|%00|\.\./|\.\.\\|/\.\.|\\\.\.|"
+    r"<\s*script|</\s*script|javascript:|vbscript:|data:|"
+    r"on(?:error|load|click|mouseover)\s*=|<\s*svg|<\s*iframe|alert\s*\(|"
+    r"https?://|ftp://|//"
+    r")",
+    re.IGNORECASE,
+)
+_CLEAN_RELATIVE_ROUTE_RE = re.compile(r"^[a-z0-9_./~:@=&+?,\-\s]+$", re.IGNORECASE)
+_WEB_ASSET_EXTENSIONS: frozenset[str] = frozenset({
+    "html", "htm", "xhtml", "php", "asp", "aspx", "jsp", "do", "action", "json", "xml",
+})
+
+
+def _inspect_double_percent_encoding(
+    original_url: str,
+    raw_path: str,
+    raw_query: str,
+    raw_fragment: str,
+    domain_relationship: str,
+    org_domain: str,
+    has_credentials: bool,
+    is_homograph: bool,
+    raw_scheme: str,
+) -> tuple[bool, str | None]:
+    """
+    Context-aware check for nested percent-encoding (`%25`).
+
+    Preserves detection for `%25` in path/authority/fragment, traversal, null bytes,
+    script/XSS payloads, external/cross-origin redirects, suspicious credential-lure
+    routes, or triple+ obfuscation while avoiding false positives on benign nested
+    relative application route parameters inside first-party/trusted HTTPS queries.
+    """
+    if "%25" not in (original_url or "").lower():
+        return False, None
+
+    path_low = (raw_path or "").lower()
+    frag_low = (raw_fragment or "").lower()
+    query_str = raw_query or ""
+    if "%25" in path_low or "%25" in frag_low or "%25" not in query_str.lower():
+        return True, "%25"
+
+    trusted_context = (
+        domain_relationship in (
+            "known_brand_domain",
+            "institutional_registry_domain",
+            "legitimate_third_party_infrastructure",
+        )
+        and raw_scheme == "https"
+        and not has_credentials
+        and not is_homograph
+    )
+
+    for seg in query_str.split("&"):
+        if "%25" not in seg.lower():
+            continue
+        raw_key, _, raw_val = seg.partition("=")
+        for part_label, raw_part in (("key", raw_key), ("value", raw_val)):
+            if "%25" not in raw_part.lower():
+                continue
+            decoded = raw_part
+            for _ in range(2):
+                next_dec = urllib.parse.unquote(decoded)
+                if next_dec == decoded:
+                    break
+                decoded = next_dec
+
+            dec_low = decoded.lower()
+            if re.search(r"%[0-9a-f]{2}", dec_low):
+                return True, f"%25 (triple+ encoding in query {part_label} '{raw_key}')"
+            if _DANGEROUS_DECODED_PAYLOAD_RE.search(decoded):
+                return True, f"%25 (malicious/redirect payload in query {part_label} '{raw_key}')"
+            if any(dec_low.endswith(ext) or f"{ext}?" in dec_low for ext in SUSPICIOUS_PAYLOAD_EXTENSIONS):
+                return True, f"%25 (payload extension in query {part_label} '{raw_key}')"
+
+            dec_tokens = {t for t in re.split(r"[^a-z0-9]+", dec_low) if t}
+            if dec_tokens & (_HOSTNAME_SUSPICIOUS_TOKENS | PHISHING_KEYWORDS):
+                return True, f"%25 (suspicious credential keyword in query '{raw_key}')"
+            if any(kw in dec_low for kw in ("sign-in", "log-in", "re-activate")):
+                return True, f"%25 (credential-lure token in query '{raw_key}')"
+
+            host_like = re.match(r"^(?:[a-z0-9-]+\.)+([a-z]{2,})(?:[/:?#]|$)", dec_low.lstrip("/"))
+            if host_like and host_like.group(1) not in _WEB_ASSET_EXTENSIONS:
+                target_host = dec_low.lstrip("/").split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].split(":", 1)[0]
+                target_org = _extract_domain_parts(target_host)[3]
+                if target_org and target_org != org_domain:
+                    return True, f"%25 (cross-origin target '{target_host}' in query '{raw_key}')"
+
+            if not trusted_context or not _CLEAN_RELATIVE_ROUTE_RE.match(decoded):
+                return True, "%25"
+
+    return False, None
+
+
 def _extract_verified_sender_context(
     sender_domain: str | None,
     analysis_context: dict[str, Any] | None,
@@ -1264,6 +1364,17 @@ def _analyze_single_url(
         if domain_relationship == "known_brand_domain"
         else f"{hostname or ''} {raw_path} {raw_query}".lower()
     )
+    double_pct_flagged, double_pct_evidence = _inspect_double_percent_encoding(
+        original_url=original_url,
+        raw_path=raw_path,
+        raw_query=raw_query,
+        raw_fragment=raw_fragment,
+        domain_relationship=domain_relationship,
+        org_domain=org_domain,
+        has_credentials=has_credentials,
+        is_homograph=is_homograph,
+        raw_scheme=raw_scheme,
+    )
     if resource_context == "passive_resource":
         matched_phish_words = []
     else:
@@ -1272,6 +1383,26 @@ def _analyze_single_url(
             kw for kw in PHISHING_KEYWORDS
             if (kw in kw_tokens) or ("-" in kw and kw in combined_text)
         ]
+        # On HTTPS known_brand_domain links, do not flag a single ordinary login/portal path
+        # keyword when query parameters contain no credential/phishing cues or evasion flags.
+        if (
+            len(matched_phish_words) == 1
+            and matched_phish_words[0] in _BENIGN_FIRST_PARTY_PORTAL_KEYWORDS
+            and domain_relationship == "known_brand_domain"
+            and raw_scheme == "https"
+            and not has_credentials
+            and not is_homograph
+            and not double_pct_flagged
+        ):
+            decoded_q = urllib.parse.unquote(urllib.parse.unquote(raw_query or "")).lower()
+            query_low = f"{(raw_query or '').lower()} {decoded_q}"
+            query_tokens = set(re.split(r"[^a-z0-9]+", query_low))
+            has_query_lure = bool(
+                (query_tokens & (PHISHING_KEYWORDS | _HOSTNAME_SUSPICIOUS_TOKENS))
+                or any(kw in query_low for kw in ("sign-in", "log-in", "re-activate", "http://", "https://"))
+            )
+            if not has_query_lure:
+                matched_phish_words = []
     if len(matched_phish_words) >= 2:
         indicators.append({
             "id": "MULTIPLE_PHISHING_KEYWORDS",
@@ -1301,18 +1432,24 @@ def _analyze_single_url(
             "score_contribution": 30,
             "evidence": "%00",
         })
-    if "%25" in original_url.lower():
+    if double_pct_flagged:
         indicators.append({
             "id": "DOUBLE_PERCENT_ENCODING",
             "title": "Double Percent-Encoding Detected",
-            "description": "URL contains '%25' indicating double-encoded characters to evade inspection engines.",
+            "description": "URL contains '%25' indicating nested percent-encoding in an untrusted path/component or suspicious payload.",
             "severity": "medium",
             "score_contribution": 15,
-            "evidence": "%25",
+            "evidence": double_pct_evidence or "%25",
         })
 
     # 8. Excessive URL length analysis
     url_len = len(original_url)
+    is_benign_passive_infra = (
+        resource_context == "passive_resource"
+        and domain_relationship in ("legitimate_third_party_infrastructure", "known_brand_domain")
+        and not has_suspicious_host
+        and not has_credentials
+    )
     if url_len > 250:
         indicators.append({
             "id": "EXCESSIVE_URL_LENGTH",
@@ -1322,7 +1459,7 @@ def _analyze_single_url(
             "score_contribution": 15,
             "evidence": f"Length: {url_len}",
         })
-    elif url_len > 120:
+    elif url_len > 120 and not is_benign_passive_infra:
         indicators.append({
             "id": "LONG_URL",
             "title": f"Unusually Long URL ({url_len} characters)",

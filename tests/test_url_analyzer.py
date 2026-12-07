@@ -758,6 +758,74 @@ class TestDomainRelationshipAndThirdPartyResources(unittest.TestCase):
                 self.assertIn("BRAND_SPOOFING_IN_SUBDOMAIN", [i["id"] for i in res["indicators"]])
                 self.assertGreaterEqual(res["heuristic_risk_score"], 40)
 
+    def test_stage5_3_benign_nested_query_encoding_passive_long_cdn_and_first_party_login(self):
+        """Stage 5.3: Benign nested query routes, long passive CDN assets, and clean first-party login paths avoid FPs."""
+        clean_urls = (
+            "https://secure.icicidirect.com/Customer/login?urlpara=trading%252fequity%252fsepexisting",
+            "https://login.microsoftonline.com/Customer/login?ru=portal%252fsettings",
+            "https://secure.icicidirect.com/Customer/login",
+            "https://paypal.com/signin",
+            "https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@0,100..900;1,100..900&family=Mulish:ital,wght@0,200..1000;1,200..1000&display=swap",
+        )
+        for u in clean_urls:
+            with self.subTest(clean_url=u):
+                res = analyze_urls(u)["results"][0]
+                self.assertEqual(res["indicators"], [], msg=f"Unexpected FP on {u}: {res['indicators']}")
+                self.assertEqual(res["heuristic_risk_score"], 0)
+
+    def test_stage5_3_malicious_double_encoding_redirects_long_urls_and_lures_still_caught(self):
+        """Stage 5.3: Traversal, null bytes, XSS, external encoded redirects, long phishing URLs, and credential lures stay flagged."""
+        malicious_cases = (
+            ("https://evil.example/portal/%252e%252e/login", None, "DOUBLE_PERCENT_ENCODING"),
+            ("https://secure.icicidirect.com/Customer/%252e%252e/admin", None, "DOUBLE_PERCENT_ENCODING"),
+            ("https://secure.icicidirect.com/Customer/login?next=%252e%252e%252fetc%252fpasswd", None, "DOUBLE_PERCENT_ENCODING"),
+            ("https://secure.icicidirect.com/Customer/login?urlpara=https%253a%252f%252fevil.example%252fsteal", None, "DOUBLE_PERCENT_ENCODING"),
+            ("https://evil.example/?next=http%253a%252f%252fphish.example", None, "DOUBLE_PERCENT_ENCODING"),
+            ("https://secure.icicidirect.com/Customer/login?q=%253cscript%253ealert(1)", None, "DOUBLE_PERCENT_ENCODING"),
+            ("https://secure.icicidirect.com/Customer/login?next=%252fverify%252fotp", None, "DOUBLE_PERCENT_ENCODING"),
+            ("https://secure.icicidirect.com/Customer/login?p=%252e%2500.exe", None, "DOUBLE_PERCENT_ENCODING"),
+            ("https://evil.example/portal/" + ("a" * 115), None, "LONG_URL"),
+            ("https://fonts.googleapis.com/css2?family=" + ("a" * 240), None, "EXCESSIVE_URL_LENGTH"),
+            ("https://secure.icicidirect.com/Customer/verify-password", None, "MULTIPLE_PHISHING_KEYWORDS"),
+            ("https://secure.icicidirect.com/Customer/login?next=verify", None, "MULTIPLE_PHISHING_KEYWORDS"),
+            ("http://secure.icicidirect.com/Customer/login", None, "INSECURE_HTTP_SCHEME"),
+            ("https://icici-login.evil.example/Customer/login", {"sender_domain": "icicidirect.com"}, "BRAND_SPOOFING_IN_SUBDOMAIN"),
+            ("https://icici-login.example/Customer/login", {"sender_domain": "icicidirect.com"}, "BRAND_NAME_MISMATCH"),
+            ("https://icici-login.evil.example/Customer/login", {"sender_domain": "icicidirect.com"}, "PHISHING_KEYWORD_PRESENT"),
+        )
+        for url_str, ctx, expected_ind in malicious_cases:
+            with self.subTest(url=url_str[:65], expected=expected_ind):
+                res = analyze_urls(url_str, context=ctx)["results"][0]
+                ind_ids = [i["id"] for i in res["indicators"]]
+                self.assertIn(expected_ind, ind_ids)
+                self.assertGreater(res["heuristic_risk_score"], 0)
+
+    def test_stage5_3_contradictory_and_malformed_auth_never_grant_redirect_alignment(self):
+        """Part 4: Contradictory or malformed auth_result must never suppress redirect brand spoofing."""
+        redirect_target = "https://icicidirect.onelink.me/1234?pid=email&c=stock_sip"
+        bad_auth_contexts = (
+            {"sender_domain": "icicidirect.com", "auth_result": "corrupt-string"},
+            {
+                "sender_domain": "icicidirect.com",
+                "auth_result": {
+                    "dkim": {"overall_result": "pass", "signatures": [{"domain": "icicidirect.com", "result": "pass"}]},
+                    "dmarc": {"result": "fail"},
+                },
+            },
+            {
+                "sender_domain": "icicidirect.com",
+                "auth_result": {
+                    "dkim": {"overall_result": "pass", "signatures": [{"domain": "icicidirect.com", "result": "fail"}]},
+                    "dmarc": {"result": "not_checked"},
+                },
+            },
+        )
+        for ctx in bad_auth_contexts:
+            with self.subTest(ctx=ctx):
+                res = analyze_urls(redirect_target, context=ctx)["results"][0]
+                self.assertIn("BRAND_SPOOFING_IN_SUBDOMAIN", [i["id"] for i in res["indicators"]])
+                self.assertEqual(res["domain_info"]["sender_authentication_status"], "unauthenticated_claim")
+
 
 if __name__ == "__main__":
     unittest.main()

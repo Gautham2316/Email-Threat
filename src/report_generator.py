@@ -218,10 +218,12 @@ def _extract_ai_banner_summary(ai_data: Optional[dict[str, Any]]) -> dict[str, s
         conf_pct = f"{float(confidence) * 100:.2f}%" if float(confidence) <= 1.0 else f"{confidence}%"
     else:
         conf_pct = "N/A"
+    status_label = _format_ai_model_status_label(model_status)
+    detailed_status = str(model_meta.get("status_detail") or status_label)
     return {
         "verdict": str(verdict).upper(),
         "confidence_text": conf_pct,
-        "status_note": f"Model status: {model_status}. Internal softmax output only; not calibrated probability (see Section 6).",
+        "status_note": f"Model status: {detailed_status} ({model_status}). Internal softmax output only; not calibrated probability (see Section 6).",
     }
 
 
@@ -2341,12 +2343,28 @@ def _build_ai_section(
     else:
         conf_pct = "N/A (not executed)"
 
+    status_label = _format_ai_model_status_label(model_status)
+    detailed_status = str(model_meta.get("status_detail") or "")
+    if not detailed_status:
+        try:
+            from src.ai_text_analyzer import derive_detailed_model_status as _derive_ai_detail
+        except ImportError:
+            try:
+                from ai_text_analyzer import derive_detailed_model_status as _derive_ai_detail  # type: ignore[no-redef]
+            except ImportError:
+                _derive_ai_detail = None  # type: ignore[assignment]
+        detailed_status = _derive_ai_detail(ai_data) if callable(_derive_ai_detail) else status_label
     output_policy = (
         classification.get("output_policy")
         or ai_data.get("output_policy")
-        or "N/A"
+        or ("MODEL ERROR" if str(model_status).lower() == "error" else ("MODEL UNAVAILABLE" if str(model_status).lower() == "unavailable" else "N/A"))
     )
     intent_corr = classification.get("intent_corroboration") or "not_evaluated"
+    status_display = (
+        f"<b>{_safe_xml(detailed_status)}</b> ({_safe_xml(model_status)})"
+        if detailed_status
+        else f"<b>{_safe_xml(status_label)}</b> ({_safe_xml(model_status)})"
+    )
 
     ai_rows = [
         [
@@ -2365,7 +2383,7 @@ def _build_ai_section(
             Paragraph("Internal Softmax Confidence:", styles["TableCellBold"]),
             Paragraph(f"<b>{conf_pct}</b> <font size=6 color='#475569'>(Uncalibrated)</font>", styles["TableCellBold"]),
             Paragraph("Runtime Execution Status:", styles["TableCellBold"]),
-            Paragraph(_safe_xml(model_status), styles["TableCell"]),
+            Paragraph(status_display, styles["TableCell"]),
         ],
     ]
 
@@ -2744,6 +2762,38 @@ def _build_bec_section(
     return story
 
 
+_LEDGER_SEVERITY_LABELS: dict[str, str] = {
+    "critical": "CRITICAL",
+    "high": "HIGH",
+    "medium": "MEDIUM",
+    "low": "LOW",
+    "none": "NONE",
+    "info": "INFO",
+}
+
+
+def _format_ledger_severity(severity_raw: Any) -> str:
+    """Format evidence ledger severity cleanly without truncating MEDIUM to MEDI."""
+    if not isinstance(severity_raw, str) or not severity_raw.strip():
+        return "UNAVAIL"
+    norm = severity_raw.strip().lower()
+    if norm in _LEDGER_SEVERITY_LABELS:
+        return _LEDGER_SEVERITY_LABELS[norm]
+    return norm[:8].upper()
+
+
+def _format_ai_model_status_label(model_status: Any) -> str:
+    """Normalize raw model execution status into MODEL LOADED / MODEL UNAVAILABLE / MODEL ERROR."""
+    norm = str(model_status or "").strip().lower()
+    if norm == "loaded":
+        return "MODEL LOADED"
+    if norm == "error":
+        return "MODEL ERROR"
+    if norm == "not_run":
+        return "MODEL NOT RUN"
+    return "MODEL UNAVAILABLE"
+
+
 def _build_evidence_chain_table(
     risk_data: dict[str, Any],
     styles: dict[str, ParagraphStyle],
@@ -2805,7 +2855,7 @@ def _build_evidence_chain_table(
         rationale_raw = e.get("explanation") or e.get("description") or e.get("title")
         pillar = pillar_raw if isinstance(pillar_raw, str) and pillar_raw else "Unavailable"
         ind = indicator_raw if isinstance(indicator_raw, str) and indicator_raw else "Unavailable"
-        sev = severity_raw[:4].upper() if isinstance(severity_raw, str) else "UNAV"
+        sev = _format_ledger_severity(severity_raw)
         expl = rationale_raw if isinstance(rationale_raw, str) else "Rationale unavailable."
 
         issues: list[str] = []
@@ -2968,7 +3018,7 @@ def _build_evidence_chain_table(
         Paragraph(f"<b>{_safe_xml(recon_status_str, max_len=None)}</b>", styles["TableCellBold"]),
     ])
 
-    col_widths = [64, 86, 26, 22, 26, 30, 36, 46, 204]
+    col_widths = [64, 86, 38, 22, 26, 30, 36, 46, 192]
     ev_table = Table(rows, colWidths=col_widths, repeatRows=1, splitByRow=1)
     ev_table.setStyle(
         TableStyle([

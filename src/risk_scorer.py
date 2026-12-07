@@ -888,11 +888,26 @@ def _evaluate_url_threats(
             severity = "high"
             if not explanation:
                 explanation = "Deceptive credentials or host authority embedded in URL authority segment."
-        elif any(term in ind_id for term in ("PATH_TRAVERSAL", "NULL_BYTE", "PERCENT_ENCODING")):
+        elif any(term in ind_id for term in ("PATH_TRAVERSAL", "NULL_BYTE")):
             base_score = 18
             severity = "high"
             if not explanation:
                 explanation = "Evasion or path manipulation sequence detected in URL."
+        elif "PERCENT_ENCODING" in ind_id:
+            sample_sev = str(sample.get("severity") or "medium").lower()
+            sample_pts = sample.get("score_contribution")
+            if sample_sev in ("high", "critical"):
+                base_score = 18
+                severity = sample_sev
+            else:
+                try:
+                    parsed_pts = int(sample_pts) if sample_pts is not None else 15
+                except (TypeError, ValueError):
+                    parsed_pts = 15
+                base_score = max(1, min(25, parsed_pts))
+                severity = sample_sev if sample_sev in ("low", "medium") else "medium"
+            if not explanation:
+                explanation = "Nested percent-encoding sequence detected in URL."
         elif any(term in ind_id for term in ("PUNYCODE", "HOMOGRAPH")):
             base_score = 18
             severity = "high"
@@ -1066,8 +1081,8 @@ def _evaluate_ai_content(
     status = "evaluated"
 
     if (
-        output_policy in ("MODEL UNAVAILABLE", "UNSUPPORTED MODEL LABELS")
-        or interp_status == "unverified_label_mapping"
+        output_policy in ("MODEL UNAVAILABLE", "MODEL ERROR", "MODEL OUTPUT INVALID", "UNSUPPORTED MODEL LABELS")
+        or interp_status in ("unverified_label_mapping", "invalid_output")
         or verdict_lower == "unknown"
     ):
         missing_evidence.append({

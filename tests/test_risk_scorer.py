@@ -1938,6 +1938,32 @@ class TestAuthStatusesAndUncertainAIScoring(unittest.TestCase):
         self.assertEqual(ind_map.get("URL_BRAND_SPOOFING_IN_SUBDOMAIN"), "brand_in_subdomain")
         self.assertEqual(ind_map.get("URL_THIRD_PARTY_REDIRECT_DOMAIN"), "third_party_redirect_domain")
 
+    def test_double_percent_encoding_preserves_medium_severity_while_traversal_null_byte_stay_high(self):
+        """Stage 5.3: Module 6 preserves Module 3's medium/15pt severity for DOUBLE_PERCENT_ENCODING and high/18pt for traversal/null byte."""
+        from url_analyzer import analyze_urls
+
+        enc_url = analyze_urls("https://evil.example/portal/%252e%252e/home")
+        enc_ind = enc_url["results"][0]["indicators"][0]
+        self.assertEqual(enc_ind["id"], "DOUBLE_PERCENT_ENCODING")
+        self.assertEqual(enc_ind["severity"], "medium")
+        self.assertEqual(enc_ind["score_contribution"], 15)
+
+        risk_enc = calculate_email_risk(url_result=enc_url)
+        ev_enc = [e for e in risk_enc["evidence"] if e["id"] == "URL_DOUBLE_PERCENT_ENCODING"][0]
+        self.assertEqual(ev_enc["severity"], "medium")
+        self.assertEqual(ev_enc["base_points"], 15)
+        self.assertEqual(ev_enc["raw_points"], 15)
+        self.assertEqual(ev_enc["effective_contribution"], 15)
+        self.assertEqual(risk_enc["pillar_scores"]["url_threats"]["score"], 15)
+
+        trav_null = analyze_urls(["https://evil.example/../../etc/passwd", "https://evil.example/doc.jpg%00.exe"])
+        risk_tn = calculate_email_risk(url_result=trav_null)
+        ev_by_id = {e["id"]: e for e in risk_tn["evidence"]}
+        self.assertEqual(ev_by_id["URL_PATH_TRAVERSAL_DETECTED"]["severity"], "high")
+        self.assertEqual(ev_by_id["URL_PATH_TRAVERSAL_DETECTED"]["base_points"], 18)
+        self.assertEqual(ev_by_id["URL_NULL_BYTE_INJECTION"]["severity"], "high")
+        self.assertEqual(ev_by_id["URL_NULL_BYTE_INJECTION"]["base_points"], 18)
+
 
 if __name__ == "__main__":
     unittest.main()
